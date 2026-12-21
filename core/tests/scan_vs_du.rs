@@ -5,6 +5,8 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::Arc;
 
 use disk_spacer_core::{index, scan};
 use rusqlite::Connection;
@@ -122,6 +124,81 @@ fn every_total_is_own_plus_subfolders() {
         )
         .unwrap();
     assert_eq!(broken, 0);
+}
+
+#[test]
+fn a_first_scan_shows_what_it_has_found_as_it_goes() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for dir in ["a", "a/b", "a/b/c", "d"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        write(&root.join(dir).join("f"), 50_000);
+    }
+    fs::hard_link(root.join("a/f"), root.join("d/link")).unwrap();
+    // Commit at every folder, and look at the index each time a row is
+    // written: the folders being read are there, marked open, and each
+    // one's size so far is its own plus what is below it.
+    scan::PUBLISH_EVERY_MS.store(0, Relaxed);
+    let db_dir = TempDir::new().unwrap();
+    let db = db_dir.path().join("index.db");
+    let mut conn = index::open(&db).unwrap();
+    let reader = Connection::open(&db).unwrap();
+    let most_open = Arc::new(AtomicI64::new(0));
+    let wrong = Arc::new(AtomicI64::new(0));
+    let (most, bad) = (most_open.clone(), wrong.clone());
+    conn.commit_hook(Some(move || {
+        // The reader sees the commit before this one.
+        let (open, off): (i64, i64) = reader
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM dirs WHERE open),
+                        (SELECT COUNT(*) FROM scans) +
+                        (SELECT COUNT(*) FROM dirs d WHERE total_bytes != own_bytes + COALESCE(
+                            (SELECT SUM(total_bytes) FROM dirs c WHERE c.parent = d.id), 0))",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        most.fetch_max(open, Relaxed);
+        bad.fetch_add(off, Relaxed);
+        false
+    }));
+
+    let summary = scan::scan(root, &mut conn, false).unwrap();
+    conn.commit_hook(None::<fn() -> bool>);
+
+    assert!(most_open.load(Relaxed) >= 3, "saw at most {} open", most_open.load(Relaxed));
+    assert_eq!(wrong.load(Relaxed), 0);
+    assert_eq!(summary.scanned_bytes, du(root));
+    let open: i64 = conn.query_row("SELECT COUNT(*) FROM dirs WHERE open", [], |r| r.get(0)).unwrap();
+    assert_eq!(open, 0);
+    assert!(index::scan_info(&conn).unwrap().is_some());
+}
+
+#[test]
+fn a_first_scan_that_was_interrupted_is_started_again() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("a")).unwrap();
+    write(&root.join("a/f"), 50_000);
+    let (_db_dir, mut conn, _) = scan_tree(root);
+    // What a first scan leaves when it stops part of the way: some folders,
+    // the ones it was inside marked open with their sizes so far, no scan.
+    conn.execute_batch(
+        "DELETE FROM scans;
+         DELETE FROM dirs WHERE parent IS NOT NULL;
+         UPDATE dirs SET open = 1, total_bytes = 1;",
+    )
+    .unwrap();
+    assert!(index::scan_info(&conn).unwrap().is_none());
+
+    let summary = scan::scan(root, &mut conn, false).unwrap();
+
+    assert!(summary.full_walk);
+    assert!(summary.since_previous.is_none());
+    assert_eq!(summary.scanned_bytes, du(root));
+    assert_eq!(summary.dirs, 2);
+    let open: i64 = conn.query_row("SELECT COUNT(*) FROM dirs WHERE open", [], |r| r.get(0)).unwrap();
+    assert_eq!(open, 0);
 }
 
 #[test]

@@ -47,7 +47,7 @@ use crate::fsevents::{
     self, EVENT_IDS_WRAPPED, HISTORY_DONE, ITEM_IS_DIR, ITEM_RENAMED, MUST_SCAN_SUB_DIRS,
     ROOT_CHANGED,
 };
-use crate::scan::{allocated, remove_tree, Walker, LINK};
+use crate::scan::{allocated, list, remove_tree, Walker, LINK};
 use crate::{index, Result};
 
 /// A full walk at least this often, whatever the history says.
@@ -288,10 +288,19 @@ impl<'a> CatchUp<'a> {
         let conn = self.conn;
         let opens = |id: i64| -> Result<Option<PathBuf>> {
             let path = index::path(conn, id)?;
-            Ok(fs::read_dir(&path).is_ok().then_some(path))
+            Ok(list(&path).is_ok().then_some(path))
         };
+        // The folders macOS asks about one at a time (Desktop, Documents,
+        // Downloads) sit directly in the home folder, and an answer opens
+        // only that one, so those are always asked.
+        let home = std::env::var_os("HOME").and_then(|home| fs::metadata(home).ok());
+        let in_home: Vec<i64> = conn
+            .prepare("SELECT id FROM dirs WHERE unreadable AND parent = ?1")?
+            .query_map([home.map_or(0, |meta| meta.ino() as i64)], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let spread = unreadable.iter().step_by(unreadable.len().div_ceil(32).max(1));
         let mut any_opens = false;
-        for &id in unreadable.iter().step_by(unreadable.len().div_ceil(32).max(1)) {
+        for &id in in_home.iter().chain(spread) {
             if opens(id)?.is_some() {
                 any_opens = true;
                 break;
@@ -341,7 +350,7 @@ impl<'a> CatchUp<'a> {
         self.conn.execute("DELETE FROM shared WHERE dir = ?1", [id])?;
         let mut plain = allocated(&meta);
         let mut present = HashSet::new();
-        let listing = fs::read_dir(path);
+        let listing = list(path);
         let unreadable = listing.is_err();
         for entry in listing.into_iter().flatten().filter_map(|e| e.ok()) {
             let Ok(meta) = entry.metadata() else { continue };

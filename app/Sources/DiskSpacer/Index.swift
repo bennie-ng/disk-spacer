@@ -7,6 +7,8 @@ struct Folder: Hashable, Sendable {
     let own: Int64
     let total: Int64
     let unreadable: Bool
+    /// A first scan is still reading it: its sizes are what has been found so far.
+    let open: Bool
 }
 
 struct ScanInfo: Sendable {
@@ -26,6 +28,9 @@ struct Child: Sendable {
 /// Everything the main view needs, read in one short transaction.
 struct Loaded: Sendable {
     let scan: ScanInfo
+    /// A first scan is still writing the index, or stopped part of the way. Sizes are what it
+    /// had found, and `scan` stands in for the one that has not finished: no volume usage yet.
+    let partial: Bool
     let root: Folder
     /// Folders below the root that are still in the index, outermost first.
     let stack: [Folder]
@@ -51,7 +56,7 @@ enum IndexError: LocalizedError {
 struct Index: Sendable {
     /// The CLI's schema version when this was written. Later versions may add tables or
     /// columns but keep those of dirs, scans and changes, so any version from here up is read.
-    static let minimumSchemaVersion: Int64 = 2
+    static let minimumSchemaVersion: Int64 = 4
     let path: String
 
     /// The latest scan with the root and the chosen level, or nil when there is
@@ -67,9 +72,11 @@ struct Index: Sendable {
                 [],
                 { ScanInfo(id: $0.int(0), startedAt: Date(timeIntervalSince1970: Double($0.int(1))),
                            volumeTotal: $0.int(2), volumeUsed: $0.int(3), isMountRoot: $0.int(4) != 0) })
-            guard let scan = scans.first,
-                  let root = try db.query("\(Self.columns) FROM dirs WHERE parent IS NULL", [], Self.folder).first
+            guard let root = try db.query("\(Self.columns) FROM dirs WHERE parent IS NULL", [], Self.folder).first
             else { return nil }
+            let size = (try? FileManager.default.attributesOfFileSystem(forPath: root.name))?[.systemSize] as? Int64
+            let scan = scans.first ?? ScanInfo(id: 0, startedAt: .now, volumeTotal: size ?? root.total,
+                                               volumeUsed: root.total, isMountRoot: false)
             let baseline = scans.count > 1 ? scans[1].id : nil
 
             // Walk the remembered path down from the root; stop where a folder is gone.
@@ -88,8 +95,8 @@ struct Index: Sendable {
                 FROM dirs WHERE parent = ?1 ORDER BY total_bytes DESC, name
                 """,
                 [current.id, baseline ?? 0],
-                { Child(folder: Self.folder($0), delta: baseline == nil ? nil : $0.int(5)) })
-            return Loaded(scan: scan, root: root, stack: stack, children: children)
+                { Child(folder: Self.folder($0), delta: baseline == nil ? nil : $0.int(6)) })
+            return Loaded(scan: scan, partial: scans.isEmpty, root: root, stack: stack, children: children)
         }
     }
 
@@ -125,10 +132,10 @@ struct Index: Sendable {
         }
     }
 
-    private static let columns = "SELECT id, name, own_bytes, total_bytes, unreadable"
+    private static let columns = "SELECT id, name, own_bytes, total_bytes, unreadable, open"
 
     private static func folder(_ row: Row) -> Folder {
-        Folder(id: row.int(0), name: row.text(1), own: row.int(2), total: row.int(3), unreadable: row.int(4) != 0)
+        Folder(id: row.int(0), name: row.text(1), own: row.int(2), total: row.int(3), unreadable: row.int(4) != 0, open: row.int(5) != 0)
     }
 
     private func read<T>(_ body: (Database) throws -> T) throws -> T {

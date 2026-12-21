@@ -11,7 +11,7 @@ use crate::Result;
 
 /// Bump when the tables change. A scan rebuilds the index, so an older
 /// layout is dropped, history included, rather than migrated.
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 pub fn open(db: &Path) -> Result<Connection> {
     if let Some(dir) = db.parent() {
@@ -42,7 +42,9 @@ pub fn open(db: &Path) -> Result<Connection> {
              name        BLOB NOT NULL,     -- full path for the scan root
              own_bytes   INTEGER NOT NULL,  -- the folder itself + its files
              total_bytes INTEGER NOT NULL,  -- own_bytes + all subfolders
-             unreadable  INTEGER NOT NULL
+             unreadable  INTEGER NOT NULL,
+             open        INTEGER NOT NULL DEFAULT 0  -- a first scan is still
+                                              -- reading it: sizes so far
          );
          CREATE INDEX IF NOT EXISTS dirs_parent ON dirs (parent);
          CREATE TABLE IF NOT EXISTS scans (
@@ -121,7 +123,9 @@ fn dir_from_row(row: &rusqlite::Row) -> rusqlite::Result<Dir> {
     })
 }
 
-/// The scan root, or `None` if nothing has been scanned yet.
+/// The scan root, or `None` if nothing has been scanned yet. While a first
+/// scan is running, or after one was interrupted, there is a root but no
+/// `scan_info`, and sizes are only what had been found.
 pub fn root(conn: &Connection) -> Result<Option<Dir>> {
     Ok(conn
         .query_row(

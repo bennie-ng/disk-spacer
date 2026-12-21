@@ -62,17 +62,10 @@ struct FirstScanView: View {
                 Button("Read Again") { Task { await model.reload() } }
             } else {
             switch model.scanState {
-            case .running(let since):
+            case .running:
+                // Only until the scanner's first results arrive, a second or two.
                 ProgressView().controlSize(.large)
-                Text("Scanning this Mac for the first time").font(.title2.weight(.semibold))
-                Text("Disk Spacer is reading every folder on this volume once, to see where the space goes. Nobody can say in advance how long that takes. A few minutes is usual, and you can leave this window open.")
-                    .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    Text("Running for \(duration(context.date.timeIntervalSince(since)))")
-                        .monospacedDigit().foregroundStyle(.tertiary).font(.callout)
-                }
-                Text("Folders that macOS keeps private are listed afterwards, with a way to include them.")
-                    .font(.callout).foregroundStyle(.tertiary).multilineTextAlignment(.center).frame(maxWidth: 420)
+                Text("Starting the first scan").font(.title2.weight(.semibold))
             case .failed(let message):
                 Image(systemName: "exclamationmark.triangle").font(.system(size: 36)).foregroundStyle(.yellow)
                 Text("The first scan did not finish").font(.title2.weight(.semibold))
@@ -104,7 +97,7 @@ struct MainView: View {
             Divider()
             if model.rows.isEmpty {
                 ContentUnavailableView("Nothing below this folder", systemImage: "folder",
-                                       description: Text("The last scan found no subfolders or files here."))
+                                       description: Text(model.partial ? "The scan has found no subfolders or files here so far." : "The last scan found no subfolders or files here."))
             } else {
                 FolderList(model: model)
             }
@@ -128,18 +121,29 @@ struct VolumeHeader: View {
         if let l = model.loaded {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(human(l.scan.volumeUsed)).font(.title2.weight(.semibold))
-                    Text("used of \(human(l.scan.volumeTotal))").font(.title3).foregroundStyle(.secondary)
+                    Text(human(l.scan.volumeUsed)).font(.title2.weight(.semibold)).monospacedDigit()
+                        .contentTransition(.numericText())
+                    Text(l.partial ? "found so far" : "used of \(human(l.scan.volumeTotal))").font(.title3).foregroundStyle(.secondary)
                 }
                 UsageBar(total: l.scan.volumeTotal, seen: l.root.total, used: l.scan.volumeUsed, mountRoot: l.scan.isMountRoot)
                 HStack {
-                    TimelineView(.periodic(from: .now, by: 30)) { _ in
-                        Text("Scanned \(age(of: l.scan.startedAt))")
+                    if l.partial {
+                        Text(model.isScanning ? "First scan. Sizes grow as folders are read, and a few minutes is usual." : "The first scan stopped before it finished.")
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 30)) { _ in
+                            Text("Scanned \(age(of: l.scan.startedAt))")
+                        }
                     }
                     Spacer()
-                    if model.isScanning {
+                    if case .running(let since) = model.scanState {
                         ProgressView().controlSize(.small)
-                        Text("Scanning again. It may take seconds or minutes.")
+                        if l.partial {
+                            TimelineView(.periodic(from: since, by: 1)) { context in
+                                Text("Running for \(duration(context.date.timeIntervalSince(since)))").monospacedDigit()
+                            }
+                        } else {
+                            Text("Scanning again. It may take seconds or minutes.")
+                        }
                     }
                 }
                 .font(.callout).foregroundStyle(.secondary)
@@ -177,7 +181,7 @@ struct Banners: View {
 
     var body: some View {
         if case .failed(let message) = model.scanState {
-            banner("The scan failed: \(message)\(message.hasSuffix(".") ? "" : ".") Showing the scan from \(age(of: model.loaded?.scan.startedAt ?? .now)).", action: "Try Again") { model.startScan() }
+            banner("The scan failed: \(message)\(message.hasSuffix(".") ? "" : ".") Showing \(model.partial ? "what it had found" : "the scan from \(age(of: model.loaded?.scan.startedAt ?? .now))").", action: "Try Again") { model.startScan() }
         }
         if let error = model.readError {
             banner("The index could not be read: \(error)", action: nil) {}
@@ -207,7 +211,7 @@ struct PathBar: View {
         HStack {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    let crumbs = [model.loaded.map { $0.scan.isMountRoot ? "This Mac" : ($0.root.name as NSString).lastPathComponent } ?? ""] + model.stack.map(\.name)
+                    let crumbs = [model.rootTitle] + model.stack.map(\.name)
                     ForEach(Array(crumbs.enumerated()), id: \.offset) { depth, name in
                         if depth > 0 { Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary) }
                         if depth == crumbs.count - 1 {
@@ -222,7 +226,7 @@ struct PathBar: View {
             }
             Spacer(minLength: 12)
             if let c = model.current {
-                Text(human(c.total) + (model.atTop && model.loaded?.scan.isMountRoot == true ? " scanned" : ""))
+                Text(human(c.total) + (c.open ? " so far" : model.atTop && model.loaded?.scan.isMountRoot == true ? " scanned" : ""))
                     .monospacedDigit().foregroundStyle(.secondary)
             }
         }
@@ -270,6 +274,9 @@ struct RowView: View {
             Text(row.name).foregroundStyle(isFolder ? .primary : .secondary).lineLimit(1).truncationMode(.middle)
             if case .folder(let f) = row.kind, f.unreadable {
                 Text("unreadable").font(.caption).foregroundStyle(.secondary)
+            }
+            if case .folder(let f) = row.kind, f.open {
+                ProgressView().controlSize(.mini).help("Still being read")
             }
             Spacer(minLength: 8)
             if let d = row.delta, d != 0 {
@@ -345,6 +352,7 @@ struct RowView: View {
         var text = "\(row.name), \(human(row.bytes)), \(percent(row.bytes, of: model.denominator)) of \(model.atTop && model.unaccountedBytes != nil ? "used space" : "this folder")"
         if let d = row.delta, d != 0 { text += d > 0 ? ", grew by \(human(d)) since the previous scan" : ", shrank by \(human(d)) since the previous scan" }
         if case .folder(let f) = row.kind, f.unreadable { text += ", unreadable" }
+        if case .folder(let f) = row.kind, f.open { text += ", still being read" }
         return text
     }
 }

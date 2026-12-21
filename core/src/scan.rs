@@ -13,12 +13,18 @@
 //! folders that the volume's FSEvents history says changed since the last
 //! scan (see `update`), and walks the whole tree when that history cannot
 //! be trusted.
+//!
+//! A scan replaces the index in one step, so readers keep the last finished
+//! scan until the new one is whole. The first scan has nothing to keep, so
+//! it commits what it has found about once a second instead, and a reader
+//! can show the folders filling in.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Statement};
@@ -67,6 +73,10 @@ pub fn scan(root: &Path, conn: &mut Connection, full: bool) -> Result<ScanSummar
     let (event_id, history_id) = (None::<i64>, None::<String>);
 
     let tx = conn.transaction()?;
+    // Without a finished scan the index is empty, or holds what a first
+    // scan had found when it was interrupted; either way it is rebuilt.
+    let finished: bool =
+        tx.query_row("SELECT EXISTS (SELECT 1 FROM scans)", [], |row| row.get(0))?;
     let previous: Option<(Vec<u8>, i64, i64)> = tx
         .query_row(
             "SELECT name, total_bytes, COALESCE((SELECT MAX(started_at) FROM scans), 0)
@@ -76,23 +86,27 @@ pub fn scan(root: &Path, conn: &mut Connection, full: bool) -> Result<ScanSummar
         )
         .optional()?;
     let previous = previous
-        .filter(|(name, ..)| name == root.as_os_str().as_encoded_bytes())
+        .filter(|(name, ..)| finished && name == root.as_os_str().as_encoded_bytes())
         .map(|(_, total, started_at)| (total, started_at));
     if previous.is_none() {
         // A different folder: the history kept so far says nothing about it.
         tx.execute_batch("DELETE FROM changes; DELETE FROM scans;")?;
     }
     // Every folder's total before this scan touched it (0 for a new one),
-    // to record the changes against.
+    // to record the changes against. Not INSERT OR IGNORE: inside a trigger
+    // that gives way to how the statement that fired it handles conflicts.
     tx.execute_batch(
         "DROP TABLE IF EXISTS temp.before;
          CREATE TEMP TABLE before (id INTEGER PRIMARY KEY, parent INTEGER, total_bytes INTEGER NOT NULL);
          CREATE TEMP TRIGGER dir_added AFTER INSERT ON main.dirs BEGIN
-             INSERT OR IGNORE INTO before VALUES (new.id, new.parent, 0); END;
+             INSERT INTO before SELECT new.id, new.parent, 0
+             WHERE NOT EXISTS (SELECT 1 FROM before WHERE id = new.id); END;
          CREATE TEMP TRIGGER dir_changed AFTER UPDATE ON main.dirs BEGIN
-             INSERT OR IGNORE INTO before VALUES (old.id, old.parent, old.total_bytes); END;
+             INSERT INTO before SELECT old.id, old.parent, old.total_bytes
+             WHERE NOT EXISTS (SELECT 1 FROM before WHERE id = old.id); END;
          CREATE TEMP TRIGGER dir_removed AFTER DELETE ON main.dirs BEGIN
-             INSERT OR IGNORE INTO before VALUES (old.id, old.parent, old.total_bytes); END;",
+             INSERT INTO before SELECT old.id, old.parent, old.total_bytes
+             WHERE NOT EXISTS (SELECT 1 FROM before WHERE id = old.id); END;",
     )?;
 
     #[cfg(target_os = "macos")]
@@ -105,7 +119,9 @@ pub fn scan(root: &Path, conn: &mut Connection, full: bool) -> Result<ScanSummar
     };
     if !caught_up {
         tx.execute_batch("DELETE FROM dirs; DELETE FROM shared;")?;
-        Walker::new(&tx, meta.dev(), false)?.walk(&root, root.as_os_str(), &meta, None)?;
+        let mut walker = Walker::new(&tx, meta.dev(), false)?;
+        walker.published = (!finished).then(Instant::now);
+        walker.walk(&root, root.as_os_str(), &meta, None)?;
     }
 
     let (scanned_bytes, dirs): (i64, i64) = tx.query_row(
@@ -160,6 +176,20 @@ pub fn scan(root: &Path, conn: &mut Connection, full: bool) -> Result<ScanSummar
     })
 }
 
+/// How often a first scan commits what it has found so far, in
+/// milliseconds. Tests set it to 0, to commit at every folder.
+#[doc(hidden)]
+pub static PUBLISH_EVERY_MS: AtomicU64 = AtomicU64::new(1000);
+
+/// A folder the walk is inside, with what it has counted there so far.
+struct Open {
+    id: i64,
+    parent: Option<i64>,
+    name: Vec<u8>,
+    own: u64,
+    below: u64,
+}
+
 /// Reads folders into the index.
 pub(crate) struct Walker<'a> {
     conn: &'a Connection,
@@ -178,6 +208,11 @@ pub(crate) struct Walker<'a> {
     pub(crate) links: HashMap<i64, (u64, Option<SystemTime>, u64)>,
     /// Clone ids met on the file they were first cloned from.
     pub(crate) clone_sources: HashSet<i64>,
+    /// The folders being read, outermost first.
+    open: Vec<Open>,
+    /// When the walk last committed what it had found. `None` unless it is
+    /// the first scan, the only one that shows its progress.
+    published: Option<Instant>,
 }
 
 impl<'a> Walker<'a> {
@@ -187,8 +222,13 @@ impl<'a> Walker<'a> {
             dev,
             seen: HashSet::new(),
             insert_dir: conn.prepare(
-                "INSERT INTO dirs (id, parent, name, own_bytes, total_bytes, unreadable)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                // A first scan may already have written the row while the
+                // folder was being read.
+                "INSERT INTO dirs (id, parent, name, own_bytes, total_bytes, unreadable, open)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO UPDATE SET
+                     own_bytes = excluded.own_bytes, total_bytes = excluded.total_bytes,
+                     unreadable = excluded.unreadable, open = excluded.open",
             )?,
             insert_shared: conn.prepare(
                 "INSERT INTO shared (dir, name, kind, key, bytes, counted)
@@ -198,6 +238,8 @@ impl<'a> Walker<'a> {
             plain: HashMap::new(),
             links: HashMap::new(),
             clone_sources: HashSet::new(),
+            open: Vec::new(),
+            published: None,
         })
     }
 
@@ -218,10 +260,16 @@ impl<'a> Walker<'a> {
             remove_tree(self.conn, id)?;
         }
         let mut plain = allocated(meta);
-        let mut own = plain;
-        let mut below = 0;
+        self.open.push(Open {
+            id,
+            parent,
+            name: name.as_encoded_bytes().to_vec(),
+            own: plain,
+            below: 0,
+        });
+        self.publish()?;
 
-        let listing = fs::read_dir(path);
+        let listing = list(path);
         let unreadable = listing.is_err();
         if let Ok(listing) = listing {
             // An entry that fails here vanished mid-scan; nothing to count.
@@ -231,29 +279,60 @@ impl<'a> Walker<'a> {
                 let Ok(meta) = entry.metadata() else { continue };
                 if meta.is_dir() {
                     if meta.dev() == self.dev {
-                        below += self.walk(&entry.path(), &entry.file_name(), &meta, Some(id))?;
+                        let total =
+                            self.walk(&entry.path(), &entry.file_name(), &meta, Some(id))?;
+                        self.open.last_mut().expect("this folder is open").below += total;
                     }
                     continue;
                 }
                 let (file_plain, file_own) =
                     self.file(id, &entry.file_name(), &entry.path(), &meta)?;
                 plain += file_plain;
-                own += file_own;
+                self.open.last_mut().expect("this folder is open").own += file_own;
             }
         }
 
+        let Open { name, own, below, .. } = self.open.pop().expect("this folder is open");
         self.insert_dir.execute(params![
             id,
             parent,
-            name.as_encoded_bytes(),
+            name,
             own as i64,
             (own + below) as i64,
             unreadable,
+            false,
         ])?;
         if self.catching_up {
             self.plain.insert(id, plain);
         }
         Ok(own + below)
+    }
+
+    /// On a first scan, about once a second: writes the folders being read
+    /// with their sizes so far, marked open, and commits, so that a reader
+    /// sees the tree fill in. A scan that stops here leaves no row in
+    /// `scans`, which is how the next one knows to start again.
+    fn publish(&mut self) -> Result<()> {
+        let every = Duration::from_millis(PUBLISH_EVERY_MS.load(Relaxed));
+        if self.published.is_none_or(|at| at.elapsed() < every) {
+            return Ok(());
+        }
+        let mut total = 0;
+        for dir in self.open.iter().rev() {
+            total += dir.own + dir.below;
+            self.insert_dir.execute(params![
+                dir.id,
+                dir.parent,
+                dir.name,
+                dir.own as i64,
+                total as i64,
+                false,
+                true,
+            ])?;
+        }
+        self.conn.execute_batch("COMMIT; BEGIN")?;
+        self.published = Some(Instant::now());
+        Ok(())
     }
 
     /// Accounts for one file in folder `dir`: returns its bytes if it shares
@@ -305,6 +384,59 @@ pub(crate) fn remove_tree(conn: &Connection, id: i64) -> Result<()> {
         conn.execute(&format!("DELETE FROM dirs WHERE id IN ({TREE})"), [id])?;
     }
     Ok(())
+}
+
+/// Opens a folder for listing, without waiting for ever. macOS holds the
+/// open of a folder it protects (Desktop, Documents, another app's data)
+/// while it asks the user whether to allow it, and while that question is
+/// on screen it holds every program's, allowed or not. A folder that does
+/// not open in time counts as unreadable, like one that was refused, and a
+/// later scan reads it once it can.
+#[cfg(target_os = "macos")]
+pub(crate) fn list(path: &Path) -> std::io::Result<fs::ReadDir> {
+    /// Long enough to answer the question when it comes up.
+    const PATIENCE: Duration = Duration::from_secs(10);
+    /// Once nobody answered: every further folder behind the same question
+    /// costs this much, and there can be hundreds.
+    const PATIENCE_AFTER: Duration = Duration::from_millis(250);
+    static NOBODY_ANSWERED: AtomicBool = AtomicBool::new(false);
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    extern "C" fn nothing(_: libc::c_int) {}
+    fn alarm_in(wait: Duration) {
+        let timer = libc::itimerval {
+            it_interval: libc::timeval { tv_sec: 0, tv_usec: 0 },
+            it_value: libc::timeval {
+                tv_sec: wait.as_secs() as libc::time_t,
+                tv_usec: wait.subsec_micros() as libc::suseconds_t,
+            },
+        };
+        // SAFETY: timer is a valid itimerval and the old value is not asked for.
+        unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) };
+    }
+    // ponytail: a timer signal ends the open with EINTR. A process's signals
+    // go to its main thread first, which is where `spacer` scans; a program
+    // that scans on another thread would need pthread_kill from a watchdog.
+    HANDLER.call_once(|| {
+        // SAFETY: sigaction is plain data, for which all-zero is valid, and
+        // the handler does nothing. No SA_RESTART, or the open would resume.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut());
+        }
+    });
+    alarm_in(if NOBODY_ANSWERED.load(Relaxed) { PATIENCE_AFTER } else { PATIENCE });
+    let listing = fs::read_dir(path);
+    alarm_in(Duration::ZERO);
+    if matches!(&listing, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+        NOBODY_ANSWERED.store(true, Relaxed);
+    }
+    listing
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn list(path: &Path) -> std::io::Result<fs::ReadDir> {
+    fs::read_dir(path)
 }
 
 pub(crate) fn allocated(meta: &Metadata) -> u64 {

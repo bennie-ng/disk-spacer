@@ -75,6 +75,19 @@ A scan also walks the whole tree when:
 A scan that is interrupted leaves the previous index as it was, and the
 index can be read while a scan is writing it (SQLite's WAL mode).
 
+The first scan has no previous index to keep, so it writes what it has
+found about once a second: the folders it is still inside are marked open
+and carry their sizes so far. The reports wait for a finished scan; the
+app shows the tree filling in. A first scan that is interrupted is started
+again by the next one.
+
+macOS holds the opening of a folder it protects (Desktop, Documents,
+another app's data) while it asks whether to allow it, for as long as the
+question stays on screen. The scan waits ten seconds for the first such
+folder, then a quarter of a second for each later one, and records them as
+unreadable. The next scan tries the ones directly in the home folder
+again, so an answer given later is picked up then.
+
 Folders are told apart by inode number, so a renamed or moved folder
 keeps its history. Scanning a different folder starts a new history.
 
@@ -83,7 +96,9 @@ keeps its history. Scanning a different folder starts a new history.
 `app/` holds Disk Spacer, a SwiftUI front end. It shows the last index
 straight away with its age, runs the bundled `spacer` in the background to
 bring it up to date, and lists the folders at each level by size, with
-what each gained or lost since the previous scan. Unaccounted space has a
+what each gained or lost since the previous scan. During the first scan it
+shows the folders as they are found, with a spinner on the ones still
+being read, and they can be opened while the scan runs. Unaccounted space has a
 row of its own that explains it and leads to the Full Disk Access setting.
 The app only reads: it does not delete or move anything.
 
@@ -122,5 +137,7 @@ instead of the volume, `DISK_SPACER_SCAN_PATH`.
   located but not sized.
 - Because the app is signed ad hoc, macOS may ask for Full Disk Access
   again after each rebuild.
+- The app does not say when a scan is waiting for an answer to a macOS
+  privacy question; the folder just shows as unreadable afterwards.
 - Only macOS has been run. On other systems every scan is a full walk,
   and reflinks (Btrfs, XFS) are each counted in full.

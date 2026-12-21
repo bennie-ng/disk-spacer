@@ -60,6 +60,12 @@ final class Model {
     var current: Folder? { stack.last ?? loaded?.root }
     var isScanning: Bool { if case .running = scanState { return true } else { return false } }
     var atTop: Bool { stackIDs.isEmpty }
+    var partial: Bool { loaded?.partial == true }
+    /// The app scans the whole volume unless a test points it at one folder.
+    var rootTitle: String {
+        guard let l = loaded else { return "" }
+        return l.scan.isMountRoot || l.partial && config.scanPath == nil ? "This Mac" : (l.root.name as NSString).lastPathComponent
+    }
 
     /// Unaccounted bytes: the volume's used space minus what the scan saw.
     /// Only meaningful for a scan of the whole volume, and only shown when positive.
@@ -83,9 +89,9 @@ final class Model {
 
     // MARK: Reading the index
 
-    func reload() async {
+    func reload(keepNotice: Bool = false) async {
         generation += 1
-        notice = nil
+        if !keepNotice { notice = nil }
         let mine = generation
         let index = Index(path: config.db), ids = stackIDs
         let result = await Task.detached { Result { try index.load(stack: ids) } }.value
@@ -174,6 +180,13 @@ final class Model {
             try p.run()
             process = p
             scanState = .running(since: Date())
+            // A first scan writes what it has found about once a second; follow it.
+            Task {
+                while isScanning {
+                    try? await Task.sleep(for: .seconds(1))
+                    if isScanning, loaded?.partial != false { await reload(keepNotice: true) }
+                }
+            }
         } catch {
             scanState = .failed("The scanner could not be started (\(error.localizedDescription)).")
         }
