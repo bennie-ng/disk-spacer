@@ -9,8 +9,9 @@ SPACER="${1:-../target/release/spacer}"
 swift build -c release
 APP="build/Disk Spacer.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
+cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"  # drawn by make-icon.swift
 cp "$(swift build -c release --show-bin-path)/DiskSpacer" "$APP/Contents/MacOS/DiskSpacer"
 cp "$SPACER" "$APP/Contents/MacOS/spacer"
 # Ad-hoc signing, no App Sandbox: the app has to read the whole disk.

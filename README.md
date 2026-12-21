@@ -100,6 +100,9 @@ inside it. `app/build.sh PATH` bundles another `spacer` binary. The app
 uses the same index as the CLI,
 `~/Library/Application Support/disk-spacer/index.db`.
 
+The icon is drawn in code: `swift app/make-icon.swift` writes
+`app/AppIcon.icns` again after a change to the drawing.
+
 To try it against another index, run
 `app/build/Disk Spacer.app/Contents/MacOS/DiskSpacer` with `DISK_SPACER_DB`
 set to the index, `DISK_SPACER_BIN` to a scanner and, to scan one folder
@@ -117,7 +120,7 @@ instead of the volume, `DISK_SPACER_SCAN_PATH`.
   folders.
 - Local snapshots are listed but not sized, and unreadable folders are
   located but not sized.
-- The app has no icon, and because it is signed ad hoc, macOS may ask for
-  Full Disk Access again after each rebuild.
+- Because the app is signed ad hoc, macOS may ask for Full Disk Access
+  again after each rebuild.
 - Only macOS has been run. On other systems every scan is a full walk,
   and reflinks (Btrfs, XFS) are each counted in full.
