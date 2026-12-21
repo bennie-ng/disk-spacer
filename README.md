@@ -1,8 +1,8 @@
 # disk-spacer
 
-Tracks where disk space goes. So far it is a command-line tool: a scanner,
-an on-disk index (one row per folder) and reports on what is large, what
-changed and what the scan could not see.
+Tracks where disk space goes on a Mac. There are two parts: `spacer`, a
+command-line scanner that keeps an on-disk index (one row per folder), and
+Disk Spacer, a Mac app that shows what is in that index.
 
 ```bash
 cargo test
@@ -24,9 +24,9 @@ cargo run --release -- changes --since 7d --depth 3
 cargo run --release -- unaccounted
 ```
 
-`scan` takes an optional path (default: the main volume). `report` and
-`changes` take an optional folder inside the scanned tree. All of them
-accept `--db FILE`.
+`scan` takes an optional path (default: the main volume) and `--full`.
+`report` and `changes` take an optional folder inside the scanned tree. All
+of them accept `--db FILE`.
 
 ## What the numbers mean
 
@@ -41,8 +41,7 @@ counted once, like hard links, so the total can be lower than
 
 "Unaccounted" is the volume's used space minus what the scan could see.
 `unaccounted` lists where the unreadable folders are and whether local
-snapshots exist. On macOS, give the terminal Full Disk Access to read
-those folders.
+snapshots exist. Full Disk Access lets the scanner read those folders.
 
 ## Changes, and what happens while nothing is running
 
@@ -50,22 +49,75 @@ Each scan is compared with the one before, and the difference is stored
 per folder. `changes` shows what grew or shrank since the previous scan,
 or since the scan from `--since` ago.
 
-Nothing watches the disk in between. A scan finds whatever changed since
-the last one, however long ago that was and whether or not anything was
-running at the time. An app built on this should scan when it opens: it
-can show the last index straight away, with its age, and replace it when
-the scan finishes. A scan that is interrupted leaves the previous index
-as it was.
+Nothing has to be running between scans. macOS keeps a history of what
+changed on each volume (FSEvents), and a scan normally replays it from
+where the last scan stopped and reads again only the folders it names. The
+result is the same as walking the whole tree, apart from files that are
+still open (see below).
+
+How long that takes depends on how long ago the last scan was, not on how
+much changed. On one Mac with a million folders it took 2 to 12 seconds
+when the last scan was minutes ago, about a minute after four hours and
+about two minutes after eight. A walk of the whole volume takes about four
+minutes there, so after roughly half a day the walk is quicker; the scan
+works that out in its first couple of seconds and walks instead.
+
+A scan also walks the whole tree when:
+
+- it is the first scan, or `--full` is given;
+- the history cannot be trusted: the volume keeps none, it has been
+  replaced, or it no longer reaches back to the last scan;
+- the last full walk was more than a week ago;
+- on a whole volume, the unaccounted space has moved by more than 1 GB
+  since the last full walk, which means something grew or shrank that the
+  history did not show.
+
+A scan that is interrupted leaves the previous index as it was, and the
+index can be read while a scan is writing it (SQLite's WAL mode).
 
 Folders are told apart by inode number, so a renamed or moved folder
 keeps its history. Scanning a different folder starts a new history.
 
+## Mac app
+
+`app/` holds Disk Spacer, a SwiftUI front end. It shows the last index
+straight away with its age, runs the bundled `spacer` in the background to
+bring it up to date, and lists the folders at each level by size, with
+what each gained or lost since the previous scan. Unaccounted space has a
+row of its own that explains it and leads to the Full Disk Access setting.
+The app only reads: it does not delete or move anything.
+
+```bash
+cargo build --release
+```
+
+```bash
+app/build.sh
+```
+
+That makes `app/build/Disk Spacer.app`, signed ad hoc, with `spacer`
+inside it. `app/build.sh PATH` bundles another `spacer` binary. The app
+uses the same index as the CLI,
+`~/Library/Application Support/disk-spacer/index.db`.
+
+To try it against another index, run
+`app/build/Disk Spacer.app/Contents/MacOS/DiskSpacer` with `DISK_SPACER_DB`
+set to the index, `DISK_SPACER_BIN` to a scanner and, to scan one folder
+instead of the volume, `DISK_SPACER_SCAN_PATH`.
+
 ## Not handled yet
 
+- A file that is still open and growing (a database, a log, a virtual
+  machine's disk image) is not seen by a catch-up until it is closed.
+  Below the 1 GB mark it waits for the weekly full walk.
 - A clone that has been edited is counted in full, although it still
   shares its unchanged parts with the original.
-- Every scan reads the whole tree, a few minutes for a million folders.
-- Scan history is kept for ever; nothing prunes it.
+- Scan history is kept for ever; nothing prunes it. The index also lists
+  every hard link and clone, which makes it about 180 MB for a million
+  folders.
 - Local snapshots are listed but not sized, and unreadable folders are
   located but not sized.
-- Reflinks on Linux (Btrfs, XFS) are each counted in full.
+- The app has no icon, and because it is signed ad hoc, macOS may ask for
+  Full Disk Access again after each rebuild.
+- Only macOS has been run. On other systems every scan is a full walk,
+  and reflinks (Btrfs, XFS) are each counted in full.
