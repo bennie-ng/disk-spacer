@@ -8,10 +8,16 @@ use rusqlite::Connection;
 const USAGE: &str = "\
 Usage:
   spacer scan [PATH] [--db FILE]
-      Scan a volume and replace the index. PATH defaults to the main volume.
+      Scan a volume, replace the index and record what changed since the
+      last scan. PATH defaults to the main volume.
   spacer report [PATH] [--depth N] [--top N] [--db FILE]
       Show the largest folders from the last scan. PATH defaults to the
-      scanned folder, --depth to 1, --top to 10.";
+      scanned folder, --depth to 1, --top to 10.
+  spacer changes [PATH] [--since AGE] [--depth N] [--top N] [--db FILE]
+      Show which folders grew or shrank. Compares the last scan with the
+      one before it, or with the scan from AGE ago (30m, 12h, 7d).
+  spacer unaccounted [--top N] [--db FILE]
+      After a whole-volume scan, show what the scan could not see.";
 
 fn main() -> ExitCode {
     match run() {
@@ -30,12 +36,14 @@ fn run() -> Result<()> {
     let mut db = None;
     let mut depth = 1;
     let mut top = 10;
+    let mut since = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--db" => db = Some(PathBuf::from(value()?)),
             "--depth" => depth = value()?.parse()?,
             "--top" => top = value()?.parse()?,
+            "--since" => since = Some(parse_age(&value()?)?),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}\n{USAGE}").into()),
             _ => path = Some(PathBuf::from(arg)),
         }
@@ -57,6 +65,13 @@ fn run() -> Result<()> {
                 summary.scanned_bytes,
                 summary.dirs,
             );
+            if let Some((previous, gained)) = summary.since_previous {
+                println!(
+                    "Since the last scan {} ago: {}",
+                    human_age(now()?.saturating_sub(previous)),
+                    human_signed(gained),
+                );
+            }
             print_volume(&conn)?;
             for dir in summary.unreadable.iter().take(10) {
                 println!("  unreadable: {}", dir.display());
@@ -67,6 +82,8 @@ fn run() -> Result<()> {
             Ok(())
         }
         "report" => report(&conn, path.as_deref(), depth, top),
+        "changes" => changes(&conn, path.as_deref(), since, depth, top),
+        "unaccounted" => unaccounted(&conn, top),
         _ => Err(USAGE.into()),
     }
 }
@@ -86,28 +103,34 @@ fn default_db() -> Result<PathBuf> {
     Ok(data.join("disk-spacer/index.db"))
 }
 
-fn report(conn: &Connection, path: Option<&Path>, depth: usize, top: usize) -> Result<()> {
-    let info = index::scan_info(conn)?.ok_or("nothing scanned yet; run `spacer scan` first")?;
-    let dir = match path {
-        Some(path) => {
-            let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
-            let found = match index::find(conn, &path)? {
-                Some(dir) => Some(dir),
-                None => match alias_under_root(conn, &path)? {
-                    Some(alias) => index::find(conn, &alias)?,
-                    None => None,
-                },
-            };
-            found.ok_or_else(|| format!("{} is not in the index", path.display()))?
-        }
-        None => index::root(conn)?.ok_or("the index is empty")?,
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+fn parse_age(text: &str) -> Result<u64> {
+    [("m", 60), ("h", 3600), ("d", 86400)]
+        .iter()
+        .find_map(|(unit, seconds)| Some(text.strip_suffix(unit)?.parse::<u64>().ok()? * seconds))
+        .ok_or_else(|| format!("--since takes an age such as 30m, 12h or 7d, not {text}").into())
+}
+
+/// The last scan, or an error telling the user to run one.
+fn last_scan(conn: &Connection) -> Result<index::ScanInfo> {
+    Ok(index::scan_info(conn)?.ok_or("nothing scanned yet; run `spacer scan` first")?)
+}
+
+/// The indexed folder for `path`, or the scan root without one.
+fn locate(conn: &Connection, path: Option<&Path>) -> Result<index::Dir> {
+    let Some(path) = path else { return Ok(index::root(conn)?.ok_or("the index is empty")?) };
+    let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    let found = match index::find(conn, &path)? {
+        Some(dir) => Some(dir),
+        None => match alias_under_root(conn, &path)? {
+            Some(alias) => index::find(conn, &alias)?,
+            None => None,
+        },
     };
-    let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().saturating_sub(info.started_at);
-    println!("Last scan {} ago, took {:.1}s", human_age(age), info.duration_ms as f64 / 1000.0);
-    print_volume(conn)?;
-    println!();
-    println!("{:>9}        {}", human(dir.total_bytes), dir.name);
-    print_children(conn, &dir, depth, top, 1)
+    Ok(found.ok_or_else(|| format!("{} is not in the index", path.display()))?)
 }
 
 /// The same folder as `path`, spelled under the scan root. On macOS the data
@@ -123,6 +146,17 @@ fn alias_under_root(conn: &Connection, path: &Path) -> Result<Option<PathBuf>> {
         (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
     );
     Ok(same_folder.then_some(alias))
+}
+
+fn report(conn: &Connection, path: Option<&Path>, depth: usize, top: usize) -> Result<()> {
+    let info = last_scan(conn)?;
+    let dir = locate(conn, path)?;
+    let age = now()?.saturating_sub(info.started_at);
+    println!("Last scan {} ago, took {:.1}s", human_age(age), info.duration_ms as f64 / 1000.0);
+    print_volume(conn)?;
+    println!();
+    println!("{:>9}        {}", human(dir.total_bytes), dir.name);
+    print_children(conn, &dir, depth, top, 1)
 }
 
 fn print_children(
@@ -156,13 +190,142 @@ fn print_children(
     Ok(())
 }
 
+fn changes(
+    conn: &Connection,
+    path: Option<&Path>,
+    since: Option<u64>,
+    depth: usize,
+    top: usize,
+) -> Result<()> {
+    let info = last_scan(conn)?;
+    let dir = locate(conn, path)?;
+    let now = now()?;
+    let base = index::baseline(conn, since.map(|age| now.saturating_sub(age)))?
+        .ok_or("only one scan so far; scan again later to see what changed")?;
+    println!(
+        "Last scan {} ago, compared with the scan {} ago",
+        human_age(now.saturating_sub(info.started_at)),
+        human_age(now.saturating_sub(base.started_at)),
+    );
+    println!();
+    let growth = index::growth(conn, dir.id, base.scan)?;
+    println!("{:>10}  {}  (now {})", human_signed(growth), dir.name, human(dir.total_bytes));
+    print_changed(conn, &dir, growth, base.scan, depth, top, 1)
+}
+
+fn print_changed(
+    conn: &Connection,
+    dir: &index::Dir,
+    growth: i64,
+    since: i64,
+    depth: usize,
+    top: usize,
+    level: usize,
+) -> Result<()> {
+    if depth == 0 {
+        return Ok(());
+    }
+    let indent = "  ".repeat(level);
+    let line = |bytes: i64, label: &str| println!("{:>10}  {indent}{label}", human_signed(bytes));
+    let children = index::changed_children(conn, dir.id, since)?;
+    for (child, grown) in children.iter().take(top) {
+        line(*grown, &child.name);
+        print_changed(conn, child, *grown, since, depth - 1, top, level + 1)?;
+    }
+    if children.len() > top {
+        let rest: i64 = children[top..].iter().map(|c| c.1).sum();
+        line(rest, &format!("(smaller changes in {} more)", children.len() - top));
+    }
+    let own = growth - children.iter().map(|c| c.1).sum::<i64>();
+    if own != 0 && !children.is_empty() {
+        line(own, "(files in this folder, and folders removed from it)");
+    }
+    Ok(())
+}
+
+fn unaccounted(conn: &Connection, top: usize) -> Result<()> {
+    let info = last_scan(conn)?;
+    let root = index::root(conn)?.ok_or("the index is empty")?;
+    if !info.is_mount_root {
+        return Err(format!(
+            "the last scan covered {}, not a whole volume; run `spacer scan` without a path",
+            root.name
+        )
+        .into());
+    }
+    print_volume(conn)?;
+    println!();
+
+    // Grouped a few levels below the root: deep enough to tell a user's
+    // Library from the system's, shallow enough to stay a short list.
+    let depth = Path::new(&root.name).components().count() + 4;
+    let mut counts = std::collections::HashMap::<PathBuf, u64>::new();
+    for dir in index::unreadable(conn)? {
+        *counts.entry(dir.components().take(depth).collect()).or_default() += 1;
+    }
+    let mut groups: Vec<_> = counts.into_iter().collect();
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if groups.is_empty() {
+        println!("Every folder could be read.");
+    } else {
+        println!(
+            "{} folders could not be read, so what they hold is part of it. They are under:",
+            info.unreadable_dirs
+        );
+        for (area, count) in groups.iter().take(top) {
+            println!("{count:>7}  {}", area.display());
+        }
+        if groups.len() > top {
+            let rest: u64 = groups[top..].iter().map(|g| g.1).sum();
+            println!("{rest:>7}  ({} other places)", groups.len() - top);
+        }
+        #[cfg(target_os = "macos")]
+        println!("Give the terminal Full Disk Access and scan again to size them.");
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(dates) = local_snapshots(&root.name) {
+        println!();
+        match dates.iter().min() {
+            None => println!("No local snapshots."),
+            Some(oldest) => println!(
+                "{} local snapshots, the oldest from {oldest}. They keep deleted files on disk \
+                 until they expire; macOS does not say how much.",
+                dates.len()
+            ),
+        }
+    }
+
+    println!();
+    println!(
+        "The rest is space the file system uses for itself, and files deleted while a program \
+         still had them open."
+    );
+    Ok(())
+}
+
+/// Dates of the volume's local Time Machine snapshots, or `None` if they
+/// cannot be listed.
+#[cfg(target_os = "macos")]
+fn local_snapshots(volume: &str) -> Option<Vec<String>> {
+    let out =
+        std::process::Command::new("tmutil").args(["listlocalsnapshotdates", volume]).output().ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_digit()))
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
 fn print_volume(conn: &Connection) -> Result<()> {
     let (Some(info), Some(root)) = (index::scan_info(conn)?, index::root(conn)?) else {
         return Ok(());
     };
     println!("Volume: {} used of {}", human(info.volume_used), human(info.volume_total));
     if info.is_mount_root {
-        // Negative when files share blocks, which this scan cannot see yet.
+        // Negative when modified clones are counted in full twice.
         let unaccounted = info.volume_used as i64 - root.total_bytes as i64;
         let sign = if unaccounted < 0 { "-" } else { "" };
         println!(
@@ -188,6 +351,10 @@ fn human(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+fn human_signed(bytes: i64) -> String {
+    format!("{}{}", if bytes < 0 { "-" } else { "+" }, human(bytes.unsigned_abs()))
 }
 
 fn human_age(seconds: u64) -> String {

@@ -31,6 +31,12 @@ fn scan_tree(root: &Path) -> (TempDir, Connection, scan::ScanSummary) {
     (db_dir, conn, summary)
 }
 
+/// Bytes the folder at `path` gained after scan `since`.
+fn growth(conn: &Connection, path: &Path, since: i64) -> i64 {
+    let dir = index::find(conn, &path.canonicalize().unwrap()).unwrap().unwrap();
+    index::growth(conn, dir.id, since).unwrap()
+}
+
 fn total(conn: &Connection, path: &Path) -> u64 {
     index::find(conn, &path.canonicalize().unwrap()).unwrap().unwrap().total_bytes
 }
@@ -158,4 +164,92 @@ fn unreadable_folder_is_flagged_not_dropped() {
     assert!(dir.unreadable);
     assert!(dir.total_bytes < 100_000);
     assert_eq!(index::scan_info(&conn).unwrap().unwrap().unreadable_dirs, 1);
+    assert_eq!(index::unreadable(&conn).unwrap(), vec![locked.canonicalize().unwrap()]);
+}
+
+#[test]
+fn changes_between_scans_are_recorded_per_folder() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for dir in ["grows", "shrinks", "same", "goes"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    write(&root.join("grows/f"), 10_000);
+    write(&root.join("shrinks/f"), 500_000);
+    write(&root.join("shrinks/kept"), 1_000);
+    write(&root.join("same/f"), 20_000);
+    write(&root.join("goes/f"), 80_000);
+    let db_dir = TempDir::new().unwrap();
+    let mut conn = index::open(&db_dir.path().join("index.db")).unwrap();
+    let first = scan::scan(root, &mut conn).unwrap();
+    assert!(first.since_previous.is_none());
+    assert!(index::baseline(&conn, None).unwrap().is_none());
+    let (grows, shrinks) = (du(&root.join("grows")), du(&root.join("shrinks")));
+
+    // Nothing is watching while this happens; the next scan has to find it.
+    write(&root.join("grows/g"), 300_000);
+    fs::remove_file(root.join("shrinks/f")).unwrap();
+    fs::remove_dir_all(root.join("goes")).unwrap();
+    fs::create_dir(root.join("new")).unwrap();
+    write(&root.join("new/f"), 40_000);
+    fs::rename(root.join("same"), root.join("renamed")).unwrap();
+    let second = scan::scan(root, &mut conn).unwrap();
+
+    let gained = second.scanned_bytes as i64 - first.scanned_bytes as i64;
+    assert_eq!(second.since_previous.unwrap().1, gained);
+    let base = index::baseline(&conn, None).unwrap().unwrap();
+    assert_eq!(growth(&conn, root, base.scan), gained);
+    assert_eq!(growth(&conn, &root.join("grows"), base.scan), (du(&root.join("grows")) - grows) as i64);
+    assert_eq!(growth(&conn, &root.join("shrinks"), base.scan), du(&root.join("shrinks")) as i64 - shrinks as i64);
+    assert_eq!(growth(&conn, &root.join("new"), base.scan), du(&root.join("new")) as i64);
+    // Renamed, but still the same folder with the same contents.
+    assert_eq!(growth(&conn, &root.join("renamed"), base.scan), 0);
+    let changed: Vec<String> = index::changed_children(&conn, index::root(&conn).unwrap().unwrap().id, base.scan)
+        .unwrap()
+        .into_iter()
+        .map(|(dir, _)| dir.name)
+        .collect();
+    assert_eq!(changed, ["shrinks", "grows", "new"]);
+
+    // A third scan with nothing changed: the previous scan shows no change,
+    // the first one still shows all of it.
+    let third = scan::scan(root, &mut conn).unwrap();
+    assert_eq!(third.since_previous.unwrap().1, 0);
+    let previous = index::baseline(&conn, None).unwrap().unwrap();
+    let oldest = index::baseline(&conn, Some(0)).unwrap().unwrap();
+    assert_eq!(growth(&conn, root, previous.scan), 0);
+    assert_eq!(growth(&conn, root, oldest.scan), gained);
+
+    // Scanning another folder starts its history afresh.
+    let other = TempDir::new().unwrap();
+    assert!(scan::scan(other.path(), &mut conn).unwrap().since_previous.is_none());
+    assert!(index::baseline(&conn, None).unwrap().is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn clones_sharing_all_their_data_are_counted_once() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::create_dir(root.join("b")).unwrap();
+    write(&root.join("a/original.bin"), 1_000_000);
+    // Same bytes, written separately, so it shares nothing.
+    write(&root.join("a/lookalike.bin"), 1_000_000);
+    let cloned = Command::new("cp")
+        .arg("-c")
+        .arg(root.join("a/original.bin"))
+        .arg(root.join("b/clone.bin"))
+        .status()
+        .unwrap();
+    assert!(cloned.success());
+    let one_copy = fs::metadata(root.join("a/original.bin")).unwrap().blocks() * 512;
+
+    let (_db, conn, summary) = scan_tree(root);
+
+    // du counts the clone in full although it occupies nothing of its own.
+    assert_eq!(summary.scanned_bytes, du(root) - one_copy);
+    assert_eq!(total(&conn, &root.join("a")), du(&root.join("a")));
+    assert!(total(&conn, &root.join("b")) < 1_000_000);
 }
