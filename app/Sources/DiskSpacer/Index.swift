@@ -132,6 +132,25 @@ struct Index: Sendable {
         }
     }
 
+    /// The largest folders, at any depth, as paths below the root ("" is the root itself),
+    /// largest first. Folders under a thousandth of the whole are not looked into.
+    func largest(_ limit: Int) throws -> [(path: String, total: Int64, own: Int64)] {
+        try read { db in
+            try db.query(
+                """
+                WITH RECURSIVE tree(id, path, total, own) AS (
+                    SELECT id, '', total_bytes, own_bytes FROM dirs WHERE parent IS NULL
+                    UNION ALL
+                    SELECT d.id, tree.path || '/' || CAST(d.name AS TEXT), d.total_bytes, d.own_bytes
+                    FROM dirs d JOIN tree ON d.parent = tree.id
+                    WHERE d.total_bytes >= (SELECT total_bytes / 1000 FROM dirs WHERE parent IS NULL))
+                SELECT path, total, own FROM tree ORDER BY total DESC LIMIT ?1
+                """,
+                [Int64(limit)],
+                { (path: $0.text(0), total: $0.int(1), own: $0.int(2)) })
+        }
+    }
+
     private static let columns = "SELECT id, name, own_bytes, total_bytes, unreadable, open"
 
     private static func folder(_ row: Row) -> Folder {

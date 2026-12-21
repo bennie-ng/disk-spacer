@@ -50,6 +50,20 @@ final class Model {
     var rows: [ListRow] = []
     var unreadable: UnreadableGroups?
     var notice: String?
+    /// The folder macOS is holding while it asks the user about it; the scan is waiting.
+    var waitingOn: String?
+    /// Folders the running or last scan left out because macOS got no answer about them.
+    var leftOut: [String] = []
+    /// The clean-up suggestions sheet and what it holds.
+    var showAdvice = false
+    var advice: AdviceState = .idle
+    private var adviceProcess: Process?
+    /// How many folders are sent to Claude.
+    static let adviceFolders = 250
+
+    var waitingNotice: String? {
+        waitingOn.map { "macOS is asking whether Disk Spacer may read \($0). The scan waits a few seconds for your answer, then carries on without that folder." }
+    }
 
     private var stackIDs: [Int64] = []
     private var generation = 0
@@ -83,7 +97,7 @@ final class Model {
 
     init() {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.process?.terminate() }
+            MainActor.assumeIsolated { self?.process?.terminate(); self?.adviceProcess?.terminate() }
         }
     }
 
@@ -180,11 +194,15 @@ final class Model {
             try p.run()
             process = p
             scanState = .running(since: Date())
-            // A first scan writes what it has found about once a second; follow it.
+            readNotices("")
+            // Once a second: what the scanner says about macOS holding folders, and, on a
+            // first scan, what it has found so far.
             Task {
                 while isScanning {
                     try? await Task.sleep(for: .seconds(1))
-                    if isScanning, loaded?.partial != false { await reload(keepNotice: true) }
+                    guard isScanning else { break }
+                    readNotices((try? String(contentsOf: log, encoding: .utf8)) ?? "")
+                    if loaded?.partial != false { await reload(keepNotice: true) }
                 }
             }
         } catch {
@@ -192,15 +210,32 @@ final class Model {
         }
     }
 
+    /// The scanner's lines about folders macOS holds while it asks the user (see `list` in
+    /// core/src/scan.rs), read from everything it has written to stderr so far.
+    private func readNotices(_ text: String) {
+        var waiting: String?, left: [String] = []
+        for line in text.split(separator: "\n") {
+            guard line.hasPrefix(Self.macOSLine), let slash = line.firstIndex(of: "/") else { continue }
+            let folder = (String(line[slash...]) as NSString).lastPathComponent
+            waiting = line.contains("is asking about") ? folder : nil
+            if line.contains("did not answer about") { left.append(folder) }
+        }
+        waitingOn = waiting
+        leftOut = left
+    }
+
+    private static let macOSLine = "spacer: macOS "
+
     private func scanEnded(status: Int32, signalled: Bool, errors: String) async {
         process = nil
+        readNotices(errors)
         if status == 0 && !signalled {
             scanState = .idle
             await reload()
         } else if signalled {
             scanState = .failed("The scan was stopped before it finished.")
         } else {
-            let line = errors.split(separator: "\n").last.map(String.init) ?? "it exited with status \(status)"
+            let line = errors.split(separator: "\n").last { !$0.hasPrefix(Self.macOSLine) }.map(String.init) ?? "it exited with status \(status)"
             scanState = .failed(line.replacingOccurrences(of: "spacer: ", with: ""))
         }
     }
@@ -224,6 +259,62 @@ final class Model {
             notice = nil
         } else {
             notice = "That folder is no longer there. It will disappear from the list after the next scan."
+        }
+    }
+
+    // MARK: Clean-up suggestions
+
+    /// Sends the largest folders' names and sizes to Claude and keeps its answer.
+    func askForAdvice() {
+        guard let l = loaded, !l.partial, adviceProcess == nil else { return }
+        guard let claude = Claude.find() else {
+            advice = .failed("Claude Code was not found on this Mac. Install it, type claude in Terminal to sign in with your Claude account, then ask again.")
+            return
+        }
+        let process = Process()
+        adviceProcess = process
+        advice = .running(since: Date())
+        let index = Index(path: config.db), home = FileManager.default.homeDirectoryForCurrentUser.path
+        var root = l.root.name
+        if root.hasPrefix("/System/Volumes/Data") { root.removeFirst("/System/Volumes/Data".count) }
+        var header = "Folders below \(root.isEmpty ? "/" : root), scanned \(age(of: l.scan.startedAt)).\n"
+        if l.scan.isMountRoot {
+            header += "The volume holds \(human(l.scan.volumeTotal)), of which \(human(l.scan.volumeUsed)) is used. "
+                + "\(human(max(0, l.scan.volumeUsed - l.root.total))) of that is in folders the scan could not read.\n"
+        }
+        let limit = Self.adviceFolders
+        Task {
+            let result = await Task.detached {
+                Result {
+                    let lines = try index.largest(limit).map { row -> String in
+                        var path = root + row.path
+                        if path.hasPrefix(home) { path = "~" + path.dropFirst(home.count) }
+                        return String(format: "%8.1f %7.1f  %@", Double(row.total) / 1e9, Double(row.own) / 1e9, path.isEmpty ? "/" : path)
+                    }
+                    return try Claude.ask(process, claude: claude, listing: header + "\n   total   files  path\n" + lines.joined(separator: "\n") + "\n")
+                }
+            }.value
+            guard adviceProcess === process else { return }  // stopped, or asked again since
+            adviceProcess = nil
+            switch result {
+            case .success(let answer): advice = .done(answer, asked: Date())
+            case .failure(let error): advice = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func stopAdvice() {
+        adviceProcess?.terminate()
+        adviceProcess = nil
+        advice = .idle
+    }
+
+    func reveal(path: String) {
+        let full = (path as NSString).expandingTildeInPath
+        if FileManager.default.fileExists(atPath: full) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: full)])
+        } else {
+            NSSound.beep()
         }
     }
 

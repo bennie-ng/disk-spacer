@@ -86,7 +86,11 @@ another app's data) while it asks whether to allow it, for as long as the
 question stays on screen. The scan waits ten seconds for the first such
 folder, then a quarter of a second for each later one, and records them as
 unreadable. The next scan tries the ones directly in the home folder
-again, so an answer given later is picked up then.
+again, so an answer given later is picked up then. `spacer` says on stderr
+when it starts waiting for a folder and how that ended, and the app shows
+it: a notice while the scan waits, and afterwards which folders were left
+out. Setting `SPACER_HOLD` to a folder name makes a scan treat folders of
+that name as held, which is how this is tested.
 
 Folders are told apart by inode number, so a renamed or moved folder
 keeps its history. Scanning a different folder starts a new history.
@@ -101,6 +105,15 @@ shows the folders as they are found, with a spinner on the ones still
 being read, and they can be opened while the scan runs. Unaccounted space has a
 row of its own that explains it and leads to the Full Disk Access setting.
 The app only reads: it does not delete or move anything.
+
+Suggest Clean-up in the toolbar asks Claude what is worth removing. It
+sends the paths and sizes of the 250 largest folders, no file names and
+nothing from inside a file, and only after the button in its sheet is
+pressed. The answer is listed in two groups, what comes back by itself
+and what to look at first, each with a way to remove it and a button to
+show it in Finder. It goes through Claude Code (`claude -p`, with no tools
+and no saved session), so it uses the Claude subscription that Claude Code
+is signed in with; without Claude Code, or signed out, the sheet says so.
 
 ```bash
 cargo build --release
@@ -121,7 +134,11 @@ The icon is drawn in code: `swift app/make-icon.swift` writes
 To try it against another index, run
 `app/build/Disk Spacer.app/Contents/MacOS/DiskSpacer` with `DISK_SPACER_DB`
 set to the index, `DISK_SPACER_BIN` to a scanner and, to scan one folder
-instead of the volume, `DISK_SPACER_SCAN_PATH`.
+instead of the volume, `DISK_SPACER_SCAN_PATH`. With
+`DISK_SPACER_TIME_NAV=1` it opens a few folders, by itself and with
+double-clicks, prints how long each took and quits. `DISK_SPACER_CLAUDE`
+names a program to run in place of Claude Code, and `DISK_SPACER_ADVICE=1`
+asks for suggestions at launch and prints them.
 
 ## Not handled yet
 
@@ -137,7 +154,5 @@ instead of the volume, `DISK_SPACER_SCAN_PATH`.
   located but not sized.
 - Because the app is signed ad hoc, macOS may ask for Full Disk Access
   again after each rebuild.
-- The app does not say when a scan is waiting for an answer to a macOS
-  privacy question; the folder just shows as unreadable afterwards.
 - Only macOS has been run. On other systems every scan is a full walk,
   and reflinks (Btrfs, XFS) are each counted in full.

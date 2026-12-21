@@ -30,14 +30,19 @@ struct ContentView: View {
                 } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }
                     .help("Sort")
                     .disabled(model.loaded == nil)
+                Button { model.showAdvice = true } label: { Label("Suggest Clean-up", systemImage: "sparkles") }
+                    .help("Ask Claude what to clean up")
+                    .disabled(model.loaded == nil || model.partial)
                 Button { model.startScan() } label: { Label("Scan Again", systemImage: "arrow.clockwise") }
                     .help("Scan again")
                     .disabled(model.isScanning)
             }
         }
+        .sheet(isPresented: $model.showAdvice) { AdviceSheet(model: model) }
         .task {
             await model.reload()
             model.startScan()
+            await runNavigationTiming(model)
             await runSnapshotRequest(model)
         }
     }
@@ -66,6 +71,9 @@ struct FirstScanView: View {
                 // Only until the scanner's first results arrive, a second or two.
                 ProgressView().controlSize(.large)
                 Text("Starting the first scan").font(.title2.weight(.semibold))
+                if let waiting = model.waitingNotice {
+                    Text(waiting).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+                }
             case .failed(let message):
                 Image(systemName: "exclamationmark.triangle").font(.system(size: 36)).foregroundStyle(.yellow)
                 Text("The first scan did not finish").font(.title2.weight(.semibold))
@@ -189,6 +197,14 @@ struct Banners: View {
         if let notice = model.notice {
             banner(notice, action: nil) {}
         }
+        if let waiting = model.waitingNotice {
+            banner(waiting, action: nil) {}
+        } else if let first = model.leftOut.first {
+            let n = model.leftOut.count
+            let names = n == 1 ? first : n <= 3 ? "\(model.leftOut.dropLast().joined(separator: ", ")) and \(model.leftOut[n - 1])" : "\(first) and \(n - 1) other folders"
+            banner("macOS asked about \(names) and got no answer, so \(n == 1 ? "it is" : "they are") left out. Answer its \(n == 1 ? "question" : "questions"), then scan again.",
+                   action: model.isScanning ? nil : "Scan Again") { model.startScan() }
+        }
     }
 
     func banner(_ text: String, action: String?, run: @escaping () -> Void) -> some View {
@@ -297,7 +313,9 @@ struct RowView: View {
         .padding(.vertical, 3)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .onTapGesture { if case .smaller = row.kind { model.showSmaller.toggle() } else { model.selection = row.id } }
+        // Only on the fold row. A tap gesture on a folder's row takes its clicks away from the
+        // list, which then never sees the double-click that opens the folder.
+        .gesture(isFold ? TapGesture().onEnded { model.showSmaller.toggle() } : nil)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityHint(isFolder ? "Press Return to open" : "")
@@ -411,5 +429,106 @@ struct UnaccountedPane: View {
 
     func shortPath(_ path: String) -> String {
         path.hasPrefix("/System/Volumes/Data/") ? String(path.dropFirst("/System/Volumes/Data".count)) : path
+    }
+}
+
+// MARK: Clean-up suggestions
+
+struct AdviceSheet: View {
+    @Bindable var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            switch model.advice {
+            case .idle:
+                intro
+            case .running(let since):
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large)
+                    Text("Claude is reading the list").font(.title3.weight(.semibold))
+                    TimelineView(.periodic(from: since, by: 1)) { context in
+                        Text("It usually answers within a minute. Waiting for \(duration(context.date.timeIntervalSince(since))).")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .failed(let message):
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 32)).foregroundStyle(.yellow)
+                    Text("Claude could not be asked").font(.title3.weight(.semibold))
+                    Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center).textSelection(.enabled).frame(maxWidth: 440)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .done(let advice, let asked):
+                answer(advice, asked: asked)
+            }
+            Divider()
+            HStack {
+                Text("Disk Spacer deletes nothing. Check a suggestion before you act on it.").font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                switch model.advice {
+                case .idle:
+                    Button("Cancel") { model.showAdvice = false }.keyboardShortcut(.cancelAction)
+                    Button("Ask Claude") { model.askForAdvice() }.keyboardShortcut(.defaultAction)
+                case .running:
+                    Button("Stop") { model.stopAdvice() }.keyboardShortcut(.cancelAction)
+                case .failed:
+                    Button("Close") { model.showAdvice = false }.keyboardShortcut(.cancelAction)
+                    Button("Try Again") { model.askForAdvice() }.keyboardShortcut(.defaultAction)
+                case .done:
+                    Button("Ask Again") { model.askForAdvice() }
+                    Button("Done") { model.showAdvice = false }.keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
+        }
+        .frame(width: 640, height: 560)
+    }
+
+    var intro: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "sparkles").font(.system(size: 32)).foregroundStyle(Color.accentColor)
+            Text("Ask Claude what to clean up").font(.title3.weight(.semibold))
+            Text("Disk Spacer sends the names and sizes of your \(Model.adviceFolders) largest folders to Claude, through Claude Code on this Mac and your Claude subscription. It sends no file names and nothing that is inside a file.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 440)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    func answer(_ advice: Advice, asked: Date) -> some View {
+        let safe = advice.suggestions.filter(\.isSafe), check = advice.suggestions.filter { !$0.isSafe }
+        return List {
+            Section {
+                Text(advice.summary).textSelection(.enabled)
+            } footer: {
+                Text("From Claude, \(age(of: asked)). Sizes are its reading of the last scan.")
+            }
+            if !safe.isEmpty {
+                Section("Comes back by itself: \(human(bytes(safe)))") { ForEach(safe) { row($0) } }
+            }
+            if !check.isEmpty {
+                Section("Look before you delete: \(human(bytes(check)))") { ForEach(check) { row($0) } }
+            }
+        }
+        .listStyle(.inset)
+    }
+
+    func bytes(_ suggestions: [Suggestion]) -> Int64 { Int64(suggestions.reduce(0) { $0 + $1.gigabytes } * 1e9) }
+
+    func row(_ s: Suggestion) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(s.title).fontWeight(.semibold)
+                Spacer()
+                Text(human(Int64(s.gigabytes * 1e9))).monospacedDigit()
+                Button { model.reveal(path: s.path) } label: { Image(systemName: "magnifyingglass.circle") }
+                    .buttonStyle(.plain).help("Reveal in Finder")
+            }
+            Text(s.path).font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            Text(s.what)
+            Text(s.how).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 }
