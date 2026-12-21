@@ -174,6 +174,48 @@ fn a_first_scan_shows_what_it_has_found_as_it_goes() {
     assert!(index::scan_info(&conn).unwrap().is_some());
 }
 
+/// Takes ten seconds: the time a scan gives the first folder macOS holds.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_macos_holds_is_reported_and_left_out() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["a", "a/held", "b", "b/held", "c"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        write(&root.join(dir).join("f"), 50_000);
+    }
+    let db_dir = TempDir::new().unwrap();
+    let db = db_dir.path().join("index.db");
+    // The binary, not scan::scan: the timer's signal goes to a process's
+    // main thread, which is not where a test runs.
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_spacer"))
+        .args(["scan", "--db"])
+        .arg(&db)
+        .arg(&root)
+        .env("SPACER_HOLD", "held")
+        .output()
+        .unwrap();
+    let waited = started.elapsed().as_secs_f64();
+
+    assert!(out.status.success());
+    assert!((10.0..13.0).contains(&waited), "took {waited} s");
+    let said: Vec<String> =
+        String::from_utf8(out.stderr).unwrap().lines().map(str::to_owned).collect();
+    let (first, second) = (root.join("a/held"), root.join("b/held"));
+    assert_eq!(
+        said,
+        [
+            format!("spacer: macOS is asking about {}", first.display()),
+            format!("spacer: macOS did not answer about {}", first.display()),
+            format!("spacer: macOS did not answer about {}", second.display()),
+        ]
+    );
+    let conn = index::open(&db).unwrap();
+    assert_eq!(index::unreadable(&conn).unwrap().len(), 2);
+    assert!(index::find(&conn, &root.join("c")).unwrap().is_some());
+}
+
 #[test]
 fn a_first_scan_that_was_interrupted_is_started_again() {
     let tmp = TempDir::new().unwrap();

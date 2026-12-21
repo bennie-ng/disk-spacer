@@ -392,8 +392,13 @@ pub(crate) fn remove_tree(conn: &Connection, id: i64) -> Result<()> {
 /// on screen it holds every program's, allowed or not. A folder that does
 /// not open in time counts as unreadable, like one that was refused, and a
 /// later scan reads it once it can.
+///
+/// Says on stderr when it is waiting and how that ended, in lines that
+/// start `spacer: macOS`; the app shows them.
 #[cfg(target_os = "macos")]
 pub(crate) fn list(path: &Path) -> std::io::Result<fs::ReadDir> {
+    /// A folder that takes this long to open is being held.
+    const NOTICE_AFTER: Duration = Duration::from_secs(1);
     /// Long enough to answer the question when it comes up.
     const PATIENCE: Duration = Duration::from_secs(10);
     /// Once nobody answered: every further folder behind the same question
@@ -425,11 +430,35 @@ pub(crate) fn list(path: &Path) -> std::io::Result<fs::ReadDir> {
             libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut());
         }
     });
-    alarm_in(if NOBODY_ANSWERED.load(Relaxed) { PATIENCE_AFTER } else { PATIENCE });
-    let listing = fs::read_dir(path);
-    alarm_in(Duration::ZERO);
-    if matches!(&listing, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+    let open = |wait: Duration| {
+        alarm_in(wait);
+        // For tests, which cannot make macOS ask: SPACER_HOLD names folders
+        // to treat as held, by sleeping until the timer instead of opening.
+        let listing = if std::env::var_os("SPACER_HOLD").as_deref() == path.file_name() {
+            // SAFETY: sleep takes no pointers; a signal ends it early.
+            unsafe { libc::sleep(3600) };
+            Err(std::io::ErrorKind::Interrupted.into())
+        } else {
+            fs::read_dir(path)
+        };
+        alarm_in(Duration::ZERO);
+        listing
+    };
+    let held = |listing: &std::io::Result<fs::ReadDir>| {
+        matches!(listing, Err(e) if e.kind() == std::io::ErrorKind::Interrupted)
+    };
+    let nobody_answered = NOBODY_ANSWERED.load(Relaxed);
+    let mut listing = open(if nobody_answered { PATIENCE_AFTER } else { NOTICE_AFTER });
+    if held(&listing) && !nobody_answered {
+        eprintln!("spacer: macOS is asking about {}", path.display());
+        listing = open(PATIENCE - NOTICE_AFTER);
+        if !held(&listing) {
+            eprintln!("spacer: macOS answered about {}", path.display());
+        }
+    }
+    if held(&listing) {
         NOBODY_ANSWERED.store(true, Relaxed);
+        eprintln!("spacer: macOS did not answer about {}", path.display());
     }
     listing
 }
