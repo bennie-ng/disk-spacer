@@ -58,13 +58,13 @@ pub fn scan(root: &Path, conn: &mut Connection) -> Result<ScanSummary> {
     let duration = started.elapsed();
     tx.execute("DELETE FROM scan", [])?;
     tx.execute(
-        "INSERT INTO scan (started_at, duration_ms, volume_total, volume_free, is_mount_root)
+        "INSERT INTO scan (started_at, duration_ms, volume_total, volume_used, is_mount_root)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             started_at as i64,
             duration.as_millis() as i64,
             vol.total as i64,
-            vol.free as i64,
+            vol.used as i64,
             volume::is_mount_root(&root)?,
         ],
     )?;

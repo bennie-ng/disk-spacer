@@ -91,8 +91,14 @@ fn report(conn: &Connection, path: Option<&Path>, depth: usize, top: usize) -> R
     let dir = match path {
         Some(path) => {
             let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
-            index::find(conn, &path)?
-                .ok_or_else(|| format!("{} is not in the index", path.display()))?
+            let found = match index::find(conn, &path)? {
+                Some(dir) => Some(dir),
+                None => match alias_under_root(conn, &path)? {
+                    Some(alias) => index::find(conn, &alias)?,
+                    None => None,
+                },
+            };
+            found.ok_or_else(|| format!("{} is not in the index", path.display()))?
         }
         None => index::root(conn)?.ok_or("the index is empty")?,
     };
@@ -102,6 +108,21 @@ fn report(conn: &Connection, path: Option<&Path>, depth: usize, top: usize) -> R
     println!();
     println!("{:>9}        {}", human(dir.total_bytes), dir.name);
     print_children(conn, &dir, depth, top, 1)
+}
+
+/// The same folder as `path`, spelled under the scan root. On macOS the data
+/// volume's folders also appear at `/`, and that is the spelling canonical
+/// paths use, while the index holds them under `/System/Volumes/Data`.
+fn alias_under_root(conn: &Connection, path: &Path) -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(root) = index::root(conn)? else { return Ok(None) };
+    let Ok(rest) = path.strip_prefix("/") else { return Ok(None) };
+    let alias = Path::new(&root.name).join(rest);
+    let same_folder = matches!(
+        (path.metadata(), alias.metadata()),
+        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+    );
+    Ok(same_folder.then_some(alias))
 }
 
 fn print_children(
@@ -139,11 +160,10 @@ fn print_volume(conn: &Connection) -> Result<()> {
     let (Some(info), Some(root)) = (index::scan_info(conn)?, index::root(conn)?) else {
         return Ok(());
     };
-    let used = info.volume_total - info.volume_free;
-    println!("Volume: {} used of {}", human(used), human(info.volume_total));
+    println!("Volume: {} used of {}", human(info.volume_used), human(info.volume_total));
     if info.is_mount_root {
         // Negative when files share blocks, which this scan cannot see yet.
-        let unaccounted = used as i64 - root.total_bytes as i64;
+        let unaccounted = info.volume_used as i64 - root.total_bytes as i64;
         let sign = if unaccounted < 0 { "-" } else { "" };
         println!(
             "Unaccounted: {sign}{} ({} folders unreadable)",

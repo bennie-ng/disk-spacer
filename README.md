@@ -32,5 +32,5 @@ give the terminal Full Disk Access to read them.
 ## Not handled yet
 
 - Files sharing blocks (APFS clones) are each counted in full.
-- Not yet run on a Mac. In particular, what "unaccounted" contains there
-  (local snapshots, swap, other volumes in the APFS container) is untested.
+- What "unaccounted" is made of on a Mac, beyond unreadable folders, has
+  not been broken down.

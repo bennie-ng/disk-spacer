@@ -25,7 +25,7 @@ pub fn open(db: &Path) -> Result<Connection> {
              started_at    INTEGER NOT NULL,  -- unix seconds
              duration_ms   INTEGER NOT NULL,
              volume_total  INTEGER NOT NULL,
-             volume_free   INTEGER NOT NULL,
+             volume_used   INTEGER NOT NULL,
              is_mount_root INTEGER NOT NULL
          );",
     )?;
@@ -44,7 +44,7 @@ pub struct ScanInfo {
     pub started_at: u64,
     pub duration_ms: u64,
     pub volume_total: u64,
-    pub volume_free: u64,
+    pub volume_used: u64,
     pub is_mount_root: bool,
     pub unreadable_dirs: u64,
 }
@@ -105,7 +105,7 @@ pub fn find(conn: &Connection, path: &Path) -> Result<Option<Dir>> {
 pub fn scan_info(conn: &Connection) -> Result<Option<ScanInfo>> {
     Ok(conn
         .query_row(
-            "SELECT started_at, duration_ms, volume_total, volume_free, is_mount_root,
+            "SELECT started_at, duration_ms, volume_total, volume_used, is_mount_root,
                     (SELECT COUNT(*) FROM dirs WHERE unreadable)
              FROM scan",
             [],
@@ -114,7 +114,7 @@ pub fn scan_info(conn: &Connection) -> Result<Option<ScanInfo>> {
                     started_at: row.get::<_, i64>(0)? as u64,
                     duration_ms: row.get::<_, i64>(1)? as u64,
                     volume_total: row.get::<_, i64>(2)? as u64,
-                    volume_free: row.get::<_, i64>(3)? as u64,
+                    volume_used: row.get::<_, i64>(3)? as u64,
                     is_mount_root: row.get(4)?,
                     unreadable_dirs: row.get::<_, i64>(5)? as u64,
                 })
