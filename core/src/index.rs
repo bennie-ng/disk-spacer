@@ -11,13 +11,16 @@ use crate::Result;
 
 /// Bump when the tables change. A scan rebuilds the index, so an older
 /// layout is dropped, history included, rather than migrated.
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 pub fn open(db: &Path) -> Result<Connection> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let conn = Connection::open(db)?;
+    // Readers see the last finished scan while a new one is being written,
+    // instead of waiting for it.
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != SCHEMA_VERSION {
         conn.execute_batch(&format!(
@@ -25,6 +28,7 @@ pub fn open(db: &Path) -> Result<Connection> {
              DROP TABLE IF EXISTS scan;
              DROP TABLE IF EXISTS scans;
              DROP TABLE IF EXISTS changes;
+             DROP TABLE IF EXISTS shared;
              PRAGMA user_version = {SCHEMA_VERSION};"
         ))?;
     }
@@ -47,7 +51,10 @@ pub fn open(db: &Path) -> Result<Connection> {
              duration_ms   INTEGER NOT NULL,
              volume_total  INTEGER NOT NULL,
              volume_used   INTEGER NOT NULL,
-             is_mount_root INTEGER NOT NULL
+             is_mount_root INTEGER NOT NULL,
+             full_walk     INTEGER NOT NULL,  -- 0: caught up from FSEvents
+             fsevents_id   INTEGER,           -- latest event before the scan
+             fsevents_uuid TEXT               -- the volume's event history
          );
          -- One row per folder whose total differed from the scan before.
          -- A folder's size at an earlier scan is its size now minus the
@@ -57,7 +64,22 @@ pub fn open(db: &Path) -> Result<Connection> {
              scan  INTEGER NOT NULL,
              delta INTEGER NOT NULL,
              PRIMARY KEY (dir, scan)
-         ) WITHOUT ROWID;",
+         ) WITHOUT ROWID;
+         -- Every file that may share its data with another: hard links
+         -- (key: inode) and APFS clones (key: clone id). Each is counted in
+         -- the folder that holds its first copy in name order, as a full
+         -- walk meets them, so a scan that revisits only some folders can
+         -- still tell where each should be counted.
+         CREATE TABLE IF NOT EXISTS shared (
+             dir     INTEGER NOT NULL,
+             name    BLOB NOT NULL,
+             kind    INTEGER NOT NULL,  -- 0 hard link, 1 clone
+             key     INTEGER NOT NULL,
+             bytes   INTEGER NOT NULL,
+             counted INTEGER NOT NULL,  -- in its folder's own_bytes
+             PRIMARY KEY (dir, name)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS shared_key ON shared (kind, key);",
     )?;
     Ok(conn)
 }
@@ -210,7 +232,7 @@ pub fn unreadable(conn: &Connection) -> Result<Vec<PathBuf>> {
     ids.into_iter().map(|id| path(conn, id)).collect()
 }
 
-fn path(conn: &Connection, dir: i64) -> Result<PathBuf> {
+pub(crate) fn path(conn: &Connection, dir: i64) -> Result<PathBuf> {
     let mut names = Vec::new();
     let mut next = Some(dir);
     while let Some(id) = next {

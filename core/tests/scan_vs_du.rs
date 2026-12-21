@@ -27,7 +27,7 @@ fn write(path: &Path, bytes: usize) {
 fn scan_tree(root: &Path) -> (TempDir, Connection, scan::ScanSummary) {
     let db_dir = TempDir::new().unwrap();
     let mut conn = index::open(&db_dir.path().join("index.db")).unwrap();
-    let summary = scan::scan(root, &mut conn).unwrap();
+    let summary = scan::scan(root, &mut conn, false).unwrap();
     (db_dir, conn, summary)
 }
 
@@ -132,10 +132,10 @@ fn rescan_replaces_the_index() {
     write(&root.join("gone/f"), 50_000);
     let db_dir = TempDir::new().unwrap();
     let mut conn = index::open(&db_dir.path().join("index.db")).unwrap();
-    scan::scan(root, &mut conn).unwrap();
+    scan::scan(root, &mut conn, false).unwrap();
 
     fs::remove_dir_all(root.join("gone")).unwrap();
-    let summary = scan::scan(root, &mut conn).unwrap();
+    let summary = scan::scan(root, &mut conn, true).unwrap();
 
     assert_eq!(summary.scanned_bytes, du(root));
     assert_eq!(summary.dirs, 1);
@@ -181,7 +181,7 @@ fn changes_between_scans_are_recorded_per_folder() {
     write(&root.join("goes/f"), 80_000);
     let db_dir = TempDir::new().unwrap();
     let mut conn = index::open(&db_dir.path().join("index.db")).unwrap();
-    let first = scan::scan(root, &mut conn).unwrap();
+    let first = scan::scan(root, &mut conn, false).unwrap();
     assert!(first.since_previous.is_none());
     assert!(index::baseline(&conn, None).unwrap().is_none());
     let (grows, shrinks) = (du(&root.join("grows")), du(&root.join("shrinks")));
@@ -193,7 +193,7 @@ fn changes_between_scans_are_recorded_per_folder() {
     fs::create_dir(root.join("new")).unwrap();
     write(&root.join("new/f"), 40_000);
     fs::rename(root.join("same"), root.join("renamed")).unwrap();
-    let second = scan::scan(root, &mut conn).unwrap();
+    let second = scan::scan(root, &mut conn, true).unwrap();
 
     let gained = second.scanned_bytes as i64 - first.scanned_bytes as i64;
     assert_eq!(second.since_previous.unwrap().1, gained);
@@ -213,7 +213,7 @@ fn changes_between_scans_are_recorded_per_folder() {
 
     // A third scan with nothing changed: the previous scan shows no change,
     // the first one still shows all of it.
-    let third = scan::scan(root, &mut conn).unwrap();
+    let third = scan::scan(root, &mut conn, true).unwrap();
     assert_eq!(third.since_previous.unwrap().1, 0);
     let previous = index::baseline(&conn, None).unwrap().unwrap();
     let oldest = index::baseline(&conn, Some(0)).unwrap().unwrap();
@@ -222,7 +222,7 @@ fn changes_between_scans_are_recorded_per_folder() {
 
     // Scanning another folder starts its history afresh.
     let other = TempDir::new().unwrap();
-    assert!(scan::scan(other.path(), &mut conn).unwrap().since_previous.is_none());
+    assert!(scan::scan(other.path(), &mut conn, false).unwrap().since_previous.is_none());
     assert!(index::baseline(&conn, None).unwrap().is_none());
 }
 

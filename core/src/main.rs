@@ -7,9 +7,11 @@ use rusqlite::Connection;
 
 const USAGE: &str = "\
 Usage:
-  spacer scan [PATH] [--db FILE]
-      Scan a volume, replace the index and record what changed since the
-      last scan. PATH defaults to the main volume.
+  spacer scan [PATH] [--full] [--db FILE]
+      Scan a volume, update the index and record what changed since the
+      last scan. PATH defaults to the main volume. On macOS only the
+      folders that changed since the last scan are read, unless --full is
+      given or the change history cannot be trusted.
   spacer report [PATH] [--depth N] [--top N] [--db FILE]
       Show the largest folders from the last scan. PATH defaults to the
       scanned folder, --depth to 1, --top to 10.
@@ -37,6 +39,7 @@ fn run() -> Result<()> {
     let mut depth = 1;
     let mut top = 10;
     let mut since = None;
+    let mut full = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -44,6 +47,7 @@ fn run() -> Result<()> {
             "--depth" => depth = value()?.parse()?,
             "--top" => top = value()?.parse()?,
             "--since" => since = Some(parse_age(&value()?)?),
+            "--full" => full = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}\n{USAGE}").into()),
             _ => path = Some(PathBuf::from(arg)),
         }
@@ -56,9 +60,10 @@ fn run() -> Result<()> {
     match command.as_str() {
         "scan" => {
             let root = path.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT));
-            let summary = scan::scan(&root, &mut conn)?;
+            let summary = scan::scan(&root, &mut conn, full)?;
             println!(
-                "Scanned {} in {:.1}s: {} ({} bytes) in {} folders",
+                "{} {} in {:.1}s: {} ({} bytes) in {} folders",
+                if summary.full_walk { "Scanned" } else { "Caught up with" },
                 summary.root.display(),
                 summary.duration.as_secs_f64(),
                 human(summary.scanned_bytes),
