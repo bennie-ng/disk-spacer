@@ -447,15 +447,19 @@ struct AdviceSheet: View {
                 Text("Disk Spacer deletes nothing. Check a suggestion before you act on it.").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if askingClaude { claudeButtons } else {
-                    Button("Ask Claude…") { askingClaude = true }
-                        .help("For a second opinion on the largest folders, including ones not listed here")
+                    if model.cleanUpDetail != nil {
+                        Button("Back") { model.cleanUpDetail = nil }.keyboardShortcut(.cancelAction)
+                    } else {
+                        Button("Ask Claude…") { askingClaude = true }
+                            .help("For a second opinion on the largest folders, including ones not listed here")
+                    }
                     Button("Done") { model.showAdvice = false }.keyboardShortcut(.defaultAction)
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
         }
-        .frame(width: 680, height: 600)
-        .onAppear { model.findCleanUp() }
+        .frame(width: 680, height: 670)
+        .onAppear { model.cleanUpDetail = nil; model.findCleanUp() }
     }
 
     // MARK: What the scanner found
@@ -470,13 +474,7 @@ struct AdviceSheet: View {
             message("checkmark.circle", .green, "Nothing stands out",
                     "The last scan holds no caches, build output or other removable folders over 100 MB that Disk Spacer knows.")
         case .success(let groups):
-            List {
-                section("Comes back by itself", groups.filter(\.safe),
-                        "Caches, downloads and build output. The tool that made each one makes it again when needed.")
-                section("Look before you delete", groups.filter { !$0.safe },
-                        "These may hold something you made or still use.")
-            }
-            .listStyle(.inset)
+            if let group = groups.first(where: { $0.title == model.cleanUpDetail }) { detail(group) } else { overview(groups) }
         }
     }
 
@@ -489,45 +487,121 @@ struct AdviceSheet: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder func section(_ title: String, _ groups: [CleanUpGroup], _ note: String) -> some View {
-        if !groups.isEmpty {
-            Section {
-                ForEach(groups) { group in
-                    DisclosureGroup(isExpanded: Binding(
-                        get: { model.cleanUpOpen.contains(group.title) },
-                        set: { if $0 { model.cleanUpOpen.insert(group.title) } else { model.cleanUpOpen.remove(group.title) } })) {
-                        if let how = group.how { Text(how).foregroundStyle(.secondary).textSelection(.enabled) }
-                        ForEach(group.items) { item in
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(alignment: .firstTextBaseline) {
-                                    Text(tilde(item.path)).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
-                                        .help(item.path).textSelection(.enabled)
-                                    Spacer()
-                                    Text(human(item.bytes)).monospacedDigit()
-                                    Button { model.reveal(path: item.path) } label: { Image(systemName: "magnifyingglass.circle") }
-                                        .buttonStyle(.plain).help("Reveal in Finder")
-                                }
-                                if group.how == nil { Text(item.how).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
-                            }
-                            .accessibilityElement(children: .combine)
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(group.title).fontWeight(.semibold)
-                                Spacer()
-                                Text(human(group.bytes)).monospacedDigit()
-                            }
-                            Text(group.what).font(.callout).foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 3)
+    /// The dashboard: one figure, the disk, and a bar for each kind. Folders are a click deeper.
+    func overview(_ groups: [CleanUpGroup]) -> some View {
+        let safe = groups.filter(\.safe), check = groups.filter { !$0.safe }
+        let safeBytes = safe.reduce(0) { $0 + $1.bytes }, checkBytes = check.reduce(0) { $0 + $1.bytes }
+        let longest = groups.map(\.bytes).max() ?? 1
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(human(safe.isEmpty ? checkBytes : safeBytes)).font(.system(size: 48, weight: .semibold))
+                        Text(safe.isEmpty ? "could be freed, once you have looked at what it is"
+                                          : "can be freed, and comes back by itself when it is needed")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let scan = model.loaded?.scan {
+                        Text("From the scan \(age(of: scan.startedAt))").font(.callout).foregroundStyle(.secondary)
                     }
                 }
-            } header: {
-                Text("\(title): \(human(groups.reduce(0) { $0 + $1.bytes }))").font(.headline).foregroundStyle(.primary)
-            } footer: {
-                Text(note)
+                if let scan = model.loaded?.scan, scan.isMountRoot, scan.volumeTotal > 0 {
+                    disk(scan, safe: safeBytes, check: checkBytes)
+                }
+                kinds("Comes back by itself", safe, .cleanSafe, longest)
+                kinds("Look before you delete", check, .cleanCheck, longest)
             }
+            .padding(20)
+        }
+    }
+
+    /// How the volume splits, with a legend that carries the figures.
+    func disk(_ scan: ScanInfo, safe: Int64, check: Int64) -> some View {
+        let parts: [(name: String, bytes: Int64, colour: Color)] = [
+            ("Everything else", max(0, scan.volumeUsed - safe - check), .cleanOther),
+            ("Comes back by itself", safe, .cleanSafe),
+            ("Look before you delete", check, .cleanCheck),
+            ("Free", max(0, scan.volumeTotal - scan.volumeUsed), .cleanTrack),
+        ]
+        return VStack(alignment: .leading, spacing: 10) {
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    ForEach(parts, id: \.name) { part in
+                        Rectangle().fill(part.colour)
+                            .frame(width: max(0, (geo.size.width - 6) * Double(part.bytes) / Double(scan.volumeTotal)))
+                            .help("\(part.name): \(human(part.bytes))")
+                    }
+                }
+            }
+            .frame(height: 12)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .accessibilityHidden(true)
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(parts, id: \.name) { part in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        RoundedRectangle(cornerRadius: 2).fill(part.colour).frame(width: 10, height: 10)
+                            .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(.primary.opacity(0.15)))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(part.name).font(.callout).foregroundStyle(.secondary)
+                            Text(human(part.bytes)).fontWeight(.medium)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+    }
+
+    /// One row per kind, bars on one scale so the two lists compare.
+    @ViewBuilder func kinds(_ title: String, _ groups: [CleanUpGroup], _ colour: Color, _ longest: Int64) -> some View {
+        if !groups.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline).padding(.bottom, 4)
+                ForEach(groups) { group in
+                    KindRow(group: group, colour: colour, share: Double(group.bytes) / Double(max(1, longest))) {
+                        model.cleanUpDetail = group.title
+                    }
+                }
+            }
+        }
+    }
+
+    /// One kind's folders, and how to remove them.
+    func detail(_ group: CleanUpGroup) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(group.title).font(.title2.weight(.semibold))
+                    Spacer()
+                    Text(human(group.bytes)).font(.title2.weight(.semibold))
+                }
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2).fill(group.safe ? Color.cleanSafe : .cleanCheck).frame(width: 10, height: 10)
+                    Text("\(group.safe ? "Comes back by itself" : "Look before you delete") · \(group.items.count) \(group.items.count == 1 ? "folder" : "folders")")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                Text(group.what)
+                if let how = group.how { Text(how).foregroundStyle(.secondary).textSelection(.enabled) }
+            }
+            .padding(20)
+            Divider()
+            List(group.items) { item in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(tilde(item.path)).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                            .help(item.path).textSelection(.enabled)
+                        Spacer()
+                        Text(human(item.bytes)).monospacedDigit()
+                        Button { model.reveal(path: item.path) } label: { Image(systemName: "magnifyingglass.circle") }
+                            .buttonStyle(.plain).help("Reveal in Finder")
+                    }
+                    if group.how == nil { Text(item.how).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
+                }
+                .accessibilityElement(children: .combine)
+            }
+            .listStyle(.inset)
         }
     }
 
@@ -618,4 +692,51 @@ struct AdviceSheet: View {
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
     }
+}
+
+/// A kind of removable folder on the dashboard: its name, a bar and its size. Opens the kind.
+struct KindRow: View {
+    let group: CleanUpGroup
+    let colour: Color
+    /// The bar's length, as a share of the longest bar.
+    let share: Double
+    let open: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 12) {
+                Text(group.title).lineLimit(1).frame(width: 250, alignment: .leading)
+                GeometryReader { geo in
+                    UnevenRoundedRectangle(bottomTrailingRadius: 4, topTrailingRadius: 4).fill(colour)
+                        .frame(width: max(2, geo.size.width * share))
+                }
+                .frame(height: 12)
+                Text(human(group.bytes)).monospacedDigit().frame(width: 76, alignment: .trailing)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 6).padding(.horizontal, 8)
+            .background(RoundedRectangle(cornerRadius: 6).fill(.primary.opacity(hovering ? 0.06 : 0)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("\(group.title): \(human(group.bytes)) in \(group.items.count) \(group.items.count == 1 ? "folder" : "folders")")
+        .accessibilityLabel("\(group.title), \(human(group.bytes))")
+        .padding(.horizontal, -8)
+    }
+}
+
+extension Color {
+    /// Chart colours, stepped separately for the light and the dark window.
+    private static func chart(light: UInt32, dark: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let hex = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat(hex >> 16 & 0xff) / 255, green: CGFloat(hex >> 8 & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+        })
+    }
+    static let cleanSafe = chart(light: 0x257de0, dark: 0x338ced)
+    static let cleanCheck = chart(light: 0xf47230, dark: 0xe76624)
+    static let cleanOther = chart(light: 0x9c9c9c, dark: 0x6f6f6f)
+    static let cleanTrack = chart(light: 0xe7e7e7, dark: 0x303030)
 }

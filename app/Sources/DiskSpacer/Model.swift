@@ -58,8 +58,8 @@ final class Model {
     var showAdvice = false
     /// What the scanner found to clean up in the last scan: nil while it looks.
     var cleanUp: Result<[CleanUpGroup], AdviceError>?
-    /// Titles of the groups that are unfolded in the sheet.
-    var cleanUpOpen: Set<String> = []
+    /// Title of the group whose folders the sheet shows, or nil for the overview.
+    var cleanUpDetail: String?
     var advice: AdviceState = .idle
     private var adviceProcess: Process?
     /// How many folders are sent to Claude.

@@ -132,10 +132,13 @@ being read, and they can be opened while the scan runs. Unaccounted space has a
 row of its own that explains it and leads to the Full Disk Access setting.
 The app only reads: it does not delete or move anything.
 
-Suggest Clean-up in the toolbar shows what `spacer cleanup` finds in the
-last scan: groups that unfold into folders, each with its size, a way to
-remove it and a button to show it in Finder. Nothing leaves the Mac for
-this.
+Suggest Clean-up in the toolbar is a dashboard of what `spacer cleanup`
+finds in the last scan. It leads with how much can be freed and comes
+back by itself, shows the volume as one bar (everything else, what comes
+back, what to look at first, free), and lists each kind as a name, a bar
+and a size. Clicking a kind opens its folders, each with its size, a way
+to remove it and a button to show it in Finder; Back or Esc returns.
+Nothing leaves the Mac for this.
 
 Ask Claude in that sheet is for a second opinion on what the rules do not
 know. It sends the paths and sizes of the 250 largest folders, no file
@@ -169,8 +172,8 @@ instead of the volume, `DISK_SPACER_SCAN_PATH`. With
 double-clicks, prints how long each took and quits. `DISK_SPACER_CLAUDE`
 names a program to run in place of Claude Code, and `DISK_SPACER_ADVICE=1`
 asks it for suggestions at launch and prints them.
-`DISK_SPACER_CLEANUP="Package caches"` opens the clean-up sheet with that
-group unfolded and prints the groups.
+`DISK_SPACER_CLEANUP="Package caches"` opens the clean-up sheet at that
+kind (any other value: at the dashboard) and prints the kinds.
 
 ## Not handled yet
 
