@@ -1,5 +1,41 @@
 import Foundation
 
+/// Folders of one kind that the scanner knows can be removed (`spacer cleanup`).
+struct CleanUpGroup: Identifiable {
+    struct Item: Identifiable {
+        let path: String
+        let bytes: Int64
+        let how: String
+        var id: String { path }
+    }
+
+    let title: String
+    /// Comes back by itself when needed, as against: look before you delete.
+    let safe: Bool
+    let what: String
+    var items: [Item] = []
+
+    var id: String { title }
+    var bytes: Int64 { items.reduce(0) { $0 + $1.bytes } }
+    /// The one way to remove them, when all are removed the same way.
+    var how: String? { Set(items.map(\.how)).count == 1 ? items.first?.how : nil }
+
+    /// The scanner's lines, one folder each, largest first: safe, title, what, how, bytes, path.
+    static func parse(_ text: String) -> [CleanUpGroup] {
+        var groups: [CleanUpGroup] = []
+        for line in text.split(separator: "\n") {
+            let f = line.split(separator: "\t", maxSplits: 5, omittingEmptySubsequences: false).map(String.init)
+            guard f.count == 6, let bytes = Int64(f[4]) else { continue }
+            let i = groups.firstIndex { $0.title == f[1] } ?? {
+                groups.append(CleanUpGroup(title: f[1], safe: f[0] == "1", what: f[2]))
+                return groups.count - 1
+            }()
+            groups[i].items.append(Item(path: f[5], bytes: bytes, how: f[3]))
+        }
+        return groups.sorted { $0.bytes > $1.bytes }
+    }
+}
+
 /// What Claude suggests cleaning up, as it answers (see `Claude.schema`).
 struct Advice: Decodable, Sendable {
     let summary: String

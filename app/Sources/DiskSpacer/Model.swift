@@ -56,6 +56,10 @@ final class Model {
     var leftOut: [String] = []
     /// The clean-up suggestions sheet and what it holds.
     var showAdvice = false
+    /// What the scanner found to clean up in the last scan: nil while it looks.
+    var cleanUp: Result<[CleanUpGroup], AdviceError>?
+    /// Titles of the groups that are unfolded in the sheet.
+    var cleanUpOpen: Set<String> = []
     var advice: AdviceState = .idle
     private var adviceProcess: Process?
     /// How many folders are sent to Claude.
@@ -263,6 +267,26 @@ final class Model {
     }
 
     // MARK: Clean-up suggestions
+
+    /// Asks the scanner which folders of the last scan can be removed.
+    func findCleanUp() {
+        cleanUp = nil
+        let spacer = config.spacer, db = config.db
+        Task {
+            cleanUp = await Task.detached {
+                let p = Process(), out = Pipe()
+                p.executableURL = URL(fileURLWithPath: spacer)
+                p.arguments = ["cleanup", "--tsv", "--db", db]
+                p.standardOutput = out
+                p.standardError = FileHandle.nullDevice
+                do { try p.run() } catch { return .failure(AdviceError(error.localizedDescription)) }
+                let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                p.waitUntilExit()
+                return p.terminationStatus == 0 ? .success(CleanUpGroup.parse(text))
+                    : .failure(AdviceError("The scanner could not read the index (it exited with status \(p.terminationStatus))."))
+            }.value
+        }
+    }
 
     /// Sends the largest folders' names and sizes to Claude and keeps its answer.
     func askForAdvice() {

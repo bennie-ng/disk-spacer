@@ -372,3 +372,58 @@ fn clones_sharing_all_their_data_are_counted_once() {
     assert_eq!(total(&conn, &root.join("a")), du(&root.join("a")));
     assert!(total(&conn, &root.join("b")) < 1_000_000);
 }
+
+#[test]
+fn folders_to_clean_up_are_found_once_each() {
+    use disk_spacer_core::cleanup;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let file = |path: &str, bytes: usize| {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(&path, bytes);
+    };
+    const K: usize = 1024;
+    file("Library/Developer/Xcode/DerivedData/App/a", 400 * K);
+    file("Library/Developer/Xcode/DerivedData/App/node_modules/a", 300 * K); // part of DerivedData
+    file("Library/Caches/Yarn/a", 300 * K); // a package cache before it is an app cache
+    file("Library/Caches/com.example.app/a", 300 * K);
+    file("Library/Caches/small/a", 4 * K); // too small to list
+    file("proj/node_modules/a", 300 * K);
+    file("proj/node_modules/dep/node_modules/a", 300 * K); // part of the outer one
+    file("proj/target/debug/a", 300 * K);
+    file("other/target/a", 300 * K); // not a cargo target: no debug or release
+    file("unity/Library/a", 300 * K);
+    file("unity/Assets/a", K);
+    file("unity/ProjectSettings/a", K);
+    file("repo/.claude/worktrees/one/src/a", 300 * K);
+    file("repo/.claude/worktrees/one/node_modules/a", 500 * K);
+    file("Documents/a", 900 * K); // nobody's business
+
+    let (_db, conn, _) = scan_tree(&home);
+    let found = cleanup::find(&conn, &home, 200 * K as u64).unwrap();
+    let size = |path: &str| du(&home.join(path));
+    let got: Vec<_> = found
+        .iter()
+        .map(|f| (f.group.title, f.group.safe, f.path.strip_prefix(&home).unwrap().to_str().unwrap(), f.bytes))
+        .collect();
+    let dependencies = "Project dependencies and build output";
+    let mut want = vec![
+        ("Xcode build output", true, "Library/Developer/Xcode/DerivedData", size("Library/Developer/Xcode/DerivedData")),
+        ("Package caches", true, "Library/Caches/Yarn", size("Library/Caches/Yarn")),
+        ("App caches", true, "Library/Caches/com.example.app", size("Library/Caches/com.example.app")),
+        (dependencies, true, "proj/node_modules", size("proj/node_modules")),
+        (dependencies, true, "proj/target", size("proj/target")),
+        (dependencies, true, "unity/Library", size("unity/Library")),
+        (dependencies, true, "repo/.claude/worktrees/one/node_modules", size("repo/.claude/worktrees/one/node_modules")),
+        // The working copy without the node_modules listed above.
+        (
+            "Working copies made by Claude",
+            false,
+            "repo/.claude/worktrees/one",
+            size("repo/.claude/worktrees/one") - size("repo/.claude/worktrees/one/node_modules"),
+        ),
+    ];
+    want.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.2.cmp(b.2)));
+    assert_eq!(got, want);
+}

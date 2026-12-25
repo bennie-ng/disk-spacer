@@ -1,3 +1,4 @@
+pub mod cleanup;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
 pub mod index;

@@ -24,6 +24,10 @@ cargo run --release -- changes --since 7d --depth 3
 cargo run --release -- unaccounted
 ```
 
+```bash
+cargo run --release -- cleanup
+```
+
 `scan` takes an optional path (default: the main volume) and `--full`.
 `report` and `changes` take an optional folder inside the scanned tree. All
 of them accept `--db FILE`.
@@ -42,6 +46,28 @@ counted once, like hard links, so the total can be lower than
 "Unaccounted" is the volume's used space minus what the scan could see.
 `unaccounted` lists where the unreadable folders are and whether local
 snapshots exist. Full Disk Access lets the scanner read those folders.
+
+## What can be cleaned up
+
+`cleanup` lists the folders of the last scan that are known to be
+removable, grouped by what they are and with a way to remove each. It
+deletes nothing. The first half comes back by itself when needed: Xcode
+build output, package caches, a project's `node_modules`, `target`,
+`Pods` or Unity `Library`, and app caches. The second half is to be
+looked at first: simulators, working copies made by Claude, `/private/tmp`,
+Docker, local AI models, Python environments, Unity editors, Xcode
+archives, device backups and the Trash.
+
+The rules are the table in `core/src/cleanup.rs`: fixed places, such as
+`~/.npm`, and names found anywhere, such as a `target` that holds a `debug`
+or `release` folder. Only folders of 100 MB or more are listed, and no
+byte is listed twice. A folder inside a safe one counts as part of it; one
+listed inside an unsafe one, such as the `node_modules` of a working copy,
+is taken off that one's size. `--tsv` prints one folder per line for other
+programs, which is how the app reads it.
+
+The index has no rows for files, so a large file on its own, such as an
+old installer or a disk image, is not found this way.
 
 ## Changes, and what happens while nothing is running
 
@@ -106,12 +132,16 @@ being read, and they can be opened while the scan runs. Unaccounted space has a
 row of its own that explains it and leads to the Full Disk Access setting.
 The app only reads: it does not delete or move anything.
 
-Suggest Clean-up in the toolbar asks Claude what is worth removing. It
-sends the paths and sizes of the 250 largest folders, no file names and
-nothing from inside a file, and only after the button in its sheet is
-pressed. The answer is listed in two groups, what comes back by itself
-and what to look at first, each with a way to remove it and a button to
-show it in Finder. It goes through Claude Code (`claude -p`, with no tools
+Suggest Clean-up in the toolbar shows what `spacer cleanup` finds in the
+last scan: groups that unfold into folders, each with its size, a way to
+remove it and a button to show it in Finder. Nothing leaves the Mac for
+this.
+
+Ask Claude in that sheet is for a second opinion on what the rules do not
+know. It sends the paths and sizes of the 250 largest folders, no file
+names and nothing from inside a file, and only after the button on its
+page is pressed. The answer is listed the same way, as what comes back by
+itself and what to look at first. It goes through Claude Code (`claude -p`, with no tools
 and no saved session), so it uses the Claude subscription that Claude Code
 is signed in with; without Claude Code, or signed out, the sheet says so.
 
@@ -138,7 +168,9 @@ instead of the volume, `DISK_SPACER_SCAN_PATH`. With
 `DISK_SPACER_TIME_NAV=1` it opens a few folders, by itself and with
 double-clicks, prints how long each took and quits. `DISK_SPACER_CLAUDE`
 names a program to run in place of Claude Code, and `DISK_SPACER_ADVICE=1`
-asks for suggestions at launch and prints them.
+asks it for suggestions at launch and prints them.
+`DISK_SPACER_CLEANUP="Package caches"` opens the clean-up sheet with that
+group unfolded and prints the groups.
 
 ## Not handled yet
 

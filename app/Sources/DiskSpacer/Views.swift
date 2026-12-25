@@ -31,7 +31,7 @@ struct ContentView: View {
                     .help("Sort")
                     .disabled(model.loaded == nil)
                 Button { model.showAdvice = true } label: { Label("Suggest Clean-up", systemImage: "sparkles") }
-                    .help("Ask Claude what to clean up")
+                    .help("Show what can be removed to free space")
                     .disabled(model.loaded == nil || model.partial)
                 Button { model.startScan() } label: { Label("Scan Again", systemImage: "arrow.clockwise") }
                     .help("Scan again")
@@ -436,59 +436,146 @@ struct UnaccountedPane: View {
 
 struct AdviceSheet: View {
     @Bindable var model: Model
+    /// The second page: asking Claude about what the scanner's own list leaves out.
+    @State private var askingClaude = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            switch model.advice {
-            case .idle:
-                intro
-            case .running(let since):
-                VStack(spacing: 12) {
-                    ProgressView().controlSize(.large)
-                    Text("Claude is reading the list").font(.title3.weight(.semibold))
-                    TimelineView(.periodic(from: since, by: 1)) { context in
-                        Text("It usually answers within a minute. Waiting for \(duration(context.date.timeIntervalSince(since))).")
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .failed(let message):
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle").font(.system(size: 32)).foregroundStyle(.yellow)
-                    Text("Claude could not be asked").font(.title3.weight(.semibold))
-                    Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center).textSelection(.enabled).frame(maxWidth: 440)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .done(let advice, let asked):
-                answer(advice, asked: asked)
-            }
+            if askingClaude { claude } else { found }
             Divider()
             HStack {
                 Text("Disk Spacer deletes nothing. Check a suggestion before you act on it.").font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                switch model.advice {
-                case .idle:
-                    Button("Cancel") { model.showAdvice = false }.keyboardShortcut(.cancelAction)
-                    Button("Ask Claude") { model.askForAdvice() }.keyboardShortcut(.defaultAction)
-                case .running:
-                    Button("Stop") { model.stopAdvice() }.keyboardShortcut(.cancelAction)
-                case .failed:
-                    Button("Close") { model.showAdvice = false }.keyboardShortcut(.cancelAction)
-                    Button("Try Again") { model.askForAdvice() }.keyboardShortcut(.defaultAction)
-                case .done:
-                    Button("Ask Again") { model.askForAdvice() }
+                if askingClaude { claudeButtons } else {
+                    Button("Ask Claude…") { askingClaude = true }
+                        .help("For a second opinion on the largest folders, including ones not listed here")
                     Button("Done") { model.showAdvice = false }.keyboardShortcut(.defaultAction)
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
         }
-        .frame(width: 640, height: 560)
+        .frame(width: 680, height: 600)
+        .onAppear { model.findCleanUp() }
+    }
+
+    // MARK: What the scanner found
+
+    @ViewBuilder var found: some View {
+        switch model.cleanUp {
+        case nil:
+            ProgressView().controlSize(.large).frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .failure(let error):
+            message("exclamationmark.triangle", .yellow, "The last scan could not be read", error.localizedDescription)
+        case .success(let groups) where groups.isEmpty:
+            message("checkmark.circle", .green, "Nothing stands out",
+                    "The last scan holds no caches, build output or other removable folders over 100 MB that Disk Spacer knows.")
+        case .success(let groups):
+            List {
+                section("Comes back by itself", groups.filter(\.safe),
+                        "Caches, downloads and build output. The tool that made each one makes it again when needed.")
+                section("Look before you delete", groups.filter { !$0.safe },
+                        "These may hold something you made or still use.")
+            }
+            .listStyle(.inset)
+        }
+    }
+
+    func message(_ symbol: String, _ colour: Color, _ title: String, _ text: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: symbol).font(.system(size: 32)).foregroundStyle(colour)
+            Text(title).font(.title3.weight(.semibold))
+            Text(text).foregroundStyle(.secondary).multilineTextAlignment(.center).textSelection(.enabled).frame(maxWidth: 440)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder func section(_ title: String, _ groups: [CleanUpGroup], _ note: String) -> some View {
+        if !groups.isEmpty {
+            Section {
+                ForEach(groups) { group in
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { model.cleanUpOpen.contains(group.title) },
+                        set: { if $0 { model.cleanUpOpen.insert(group.title) } else { model.cleanUpOpen.remove(group.title) } })) {
+                        if let how = group.how { Text(how).foregroundStyle(.secondary).textSelection(.enabled) }
+                        ForEach(group.items) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(tilde(item.path)).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                                        .help(item.path).textSelection(.enabled)
+                                    Spacer()
+                                    Text(human(item.bytes)).monospacedDigit()
+                                    Button { model.reveal(path: item.path) } label: { Image(systemName: "magnifyingglass.circle") }
+                                        .buttonStyle(.plain).help("Reveal in Finder")
+                                }
+                                if group.how == nil { Text(item.how).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(group.title).fontWeight(.semibold)
+                                Spacer()
+                                Text(human(group.bytes)).monospacedDigit()
+                            }
+                            Text(group.what).font(.callout).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            } header: {
+                Text("\(title): \(human(groups.reduce(0) { $0 + $1.bytes }))").font(.headline).foregroundStyle(.primary)
+            } footer: {
+                Text(note)
+            }
+        }
+    }
+
+    func tilde(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+
+    // MARK: Asking Claude
+
+    @ViewBuilder var claude: some View {
+        switch model.advice {
+        case .idle:
+            intro
+        case .running(let since):
+            VStack(spacing: 12) {
+                ProgressView().controlSize(.large)
+                Text("Claude is reading the list").font(.title3.weight(.semibold))
+                TimelineView(.periodic(from: since, by: 1)) { context in
+                    Text("It usually answers within a minute. Waiting for \(duration(context.date.timeIntervalSince(since))).")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .failed(let text):
+            message("exclamationmark.triangle", .yellow, "Claude could not be asked", text)
+        case .done(let advice, let asked):
+            answer(advice, asked: asked)
+        }
+    }
+
+    @ViewBuilder var claudeButtons: some View {
+        if case .running = model.advice {
+            Button("Stop") { model.stopAdvice() }.keyboardShortcut(.cancelAction)
+        } else {
+            Button("Back") { askingClaude = false }.keyboardShortcut(.cancelAction)
+            switch model.advice {
+            case .idle: Button("Ask Claude") { model.askForAdvice() }.keyboardShortcut(.defaultAction)
+            case .failed: Button("Try Again") { model.askForAdvice() }.keyboardShortcut(.defaultAction)
+            default: Button("Ask Again") { model.askForAdvice() }
+            }
+        }
     }
 
     var intro: some View {
         VStack(spacing: 12) {
             Image(systemName: "sparkles").font(.system(size: 32)).foregroundStyle(Color.accentColor)
-            Text("Ask Claude what to clean up").font(.title3.weight(.semibold))
+            Text("Ask Claude what else to clean up").font(.title3.weight(.semibold))
             Text("Disk Spacer sends the names and sizes of your \(Model.adviceFolders) largest folders to Claude, through Claude Code on this Mac and your Claude subscription. It sends no file names and nothing that is inside a file.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 440)
         }

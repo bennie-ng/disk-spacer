@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use disk_spacer_core::{index, scan, Result};
+use disk_spacer_core::{cleanup, index, scan, Result};
 use rusqlite::Connection;
 
 const USAGE: &str = "\
@@ -19,7 +19,12 @@ Usage:
       Show which folders grew or shrank. Compares the last scan with the
       one before it, or with the scan from AGE ago (30m, 12h, 7d).
   spacer unaccounted [--top N] [--db FILE]
-      After a whole-volume scan, show what the scan could not see.";
+      After a whole-volume scan, show what the scan could not see.
+  spacer cleanup [--top N] [--tsv] [--db FILE]
+      List folders from the last scan that can be removed to free space,
+      grouped by what they are: first those that come back by themselves,
+      then those to look at first. Nothing is deleted. --tsv prints one
+      folder per line for other programs.";
 
 fn main() -> ExitCode {
     match run() {
@@ -40,6 +45,7 @@ fn run() -> Result<()> {
     let mut top = 10;
     let mut since = None;
     let mut full = false;
+    let mut tsv = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -48,6 +54,7 @@ fn run() -> Result<()> {
             "--top" => top = value()?.parse()?,
             "--since" => since = Some(parse_age(&value()?)?),
             "--full" => full = true,
+            "--tsv" => tsv = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}\n{USAGE}").into()),
             _ => path = Some(PathBuf::from(arg)),
         }
@@ -89,6 +96,7 @@ fn run() -> Result<()> {
         "report" => report(&conn, path.as_deref(), depth, top),
         "changes" => changes(&conn, path.as_deref(), since, depth, top),
         "unaccounted" => unaccounted(&conn, top),
+        "cleanup" => clean_up(&conn, top, tsv),
         _ => Err(USAGE.into()),
     }
 }
@@ -311,6 +319,54 @@ fn unaccounted(conn: &Connection, top: usize) -> Result<()> {
 
 /// Dates of the volume's local Time Machine snapshots, or `None` if they
 /// cannot be listed.
+/// Folders smaller than this are not worth a line.
+const CLEANUP_MIN: u64 = 100_000_000;
+
+fn clean_up(conn: &Connection, top: usize, tsv: bool) -> Result<()> {
+    last_scan(conn)?;
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    let found = cleanup::find(conn, &home, CLEANUP_MIN)?;
+    if tsv {
+        // ponytail: a tab or line break in a folder's name would garble its line.
+        for f in &found {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                f.group.safe as u8,
+                f.group.title,
+                f.group.what,
+                f.how,
+                f.bytes,
+                f.path.display()
+            );
+        }
+        return Ok(());
+    }
+    for (safe, heading) in [(true, "Comes back by itself"), (false, "Look before you delete")] {
+        let sum = |title: &str| found.iter().filter(|f| f.group.title == title).map(|f| f.bytes).sum::<u64>();
+        let mut groups: Vec<_> =
+            cleanup::GROUPS.iter().filter(|g| g.safe == safe).map(|g| (sum(g.title), g)).filter(|(bytes, _)| *bytes > 0).collect();
+        groups.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        println!("{heading}: {}", human(groups.iter().map(|(bytes, _)| bytes).sum()));
+        for (bytes, group) in groups {
+            println!("\n  {}  {}\n  {}", group.title, human(bytes), group.what);
+            let folders: Vec<_> = found.iter().filter(|f| f.group.title == group.title).collect();
+            for f in folders.iter().take(top) {
+                let path = match f.path.strip_prefix(&home) {
+                    Ok(rest) => Path::new("~").join(rest),
+                    Err(_) => f.path.clone(),
+                };
+                println!("  {:>10}  {}\n              {}", human(f.bytes), path.display(), f.how);
+            }
+            if folders.len() > top {
+                let rest: u64 = folders[top..].iter().map(|f| f.bytes).sum();
+                println!("  {:>10}  in {} more", human(rest), folders.len() - top);
+            }
+        }
+        println!();
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn local_snapshots(volume: &str) -> Option<Vec<String>> {
     let out =

@@ -6,6 +6,7 @@ import AppKit
 ///   DISK_SPACER_SELECT=unaccounted       select a row (by id)
 ///   DISK_SPACER_APPEARANCE=dark          dark or light
 ///   DISK_SPACER_WAIT=20                  seconds to let a scan run first
+///   DISK_SPACER_CLEANUP="Package caches" open the clean-up sheet with that group unfolded, and print what it lists
 ///   DISK_SPACER_ADVICE=1                 ask Claude for clean-up suggestions and print them
 ///   DISK_SPACER_SNAPSHOT=/path/out.png   save the window as a PNG, then quit
 @MainActor func runSnapshotRequest(_ model: Model) async {
@@ -25,6 +26,15 @@ import AppKit
         await model.loadUnreadable()
     }
     try? await Task.sleep(for: .seconds(1.5))
+    if let unfold = env["DISK_SPACER_CLEANUP"] {  // open the clean-up sheet, with the named group unfolded
+        model.showAdvice = true
+        model.cleanUpOpen = [unfold]
+        while model.cleanUp == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        if case .success(let groups) = model.cleanUp {
+            for g in groups { print(String(format: "%8.1f GB  %@  %@ (%d)", Double(g.bytes) / 1e9, g.safe ? "safe " : "check", g.title, g.items.count)) }
+        }
+        try? await Task.sleep(for: .seconds(1))
+    }
     if env["DISK_SPACER_ADVICE"] != nil {  // ask Claude, and take the picture of its answer
         model.showAdvice = true
         model.askForAdvice()
